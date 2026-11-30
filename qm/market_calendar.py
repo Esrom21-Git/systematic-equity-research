@@ -135,3 +135,45 @@ def last_complete_month(px: pd.DataFrame,
         reasons.append(why)
         cursor = (cursor.normalize().replace(day=1) - pd.Timedelta(days=1))
     return None, " | ".join(r for r in reasons if r)
+
+
+def next_session(session: pd.Timestamp) -> pd.Timestamp:
+    """The first trading session strictly after `session`."""
+    day = _as_date(session)
+    nxt = _calendar().sessions_in_range(day + pd.Timedelta(days=1),
+                                        day + pd.Timedelta(days=15))
+    if not len(nxt):
+        raise ValueError(f"no session found within 15 days after {day.date()}")
+    return _as_date(nxt[0])
+
+
+def execution_window(signal_session: pd.Timestamp,
+                     start_local: str = "09:35", end_local: str = "09:45",
+                     tz: str = "America/New_York") -> tuple[pd.Timestamp, pd.Timestamp]:
+    """The fixed order window on the session after `signal_session`, in UTC.
+
+    Local wall-clock times are converted through the exchange timezone, so the window
+    lands correctly either side of a daylight-saving change. The window is clipped to
+    the session close, which matters on an early-close day: a 13:00 close would
+    otherwise leave a window after the market had shut.
+    """
+    session = next_session(signal_session)
+    day = session.strftime("%Y-%m-%d")
+    start = pd.Timestamp(f"{day} {start_local}", tz=tz).tz_convert("UTC")
+    end = pd.Timestamp(f"{day} {end_local}", tz=tz).tz_convert("UTC")
+    close = session_close(session)
+    return min(start, close), min(end, close)
+
+
+def window_state(signal_session: pd.Timestamp, now: pd.Timestamp | None = None,
+                 **kw) -> tuple[str, pd.Timestamp, pd.Timestamp]:
+    """Where `now` sits relative to the execution window: early, open, or missed."""
+    now = pd.Timestamp(now or pd.Timestamp.now(tz="UTC"))
+    if now.tzinfo is None:
+        now = now.tz_localize("UTC")
+    start, end = execution_window(signal_session, **kw)
+    if now < start:
+        return "early", start, end
+    if now <= end:
+        return "open", start, end
+    return "missed", start, end

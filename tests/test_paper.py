@@ -211,24 +211,29 @@ def test_shell_environment_beats_the_env_file(tmp_path, monkeypatch):
 
 @pytest.fixture
 def cycle_inputs(px):
-    """Panel, prices, the month-end session, and a `now` just after it closed.
+    """Panel, prices, the month-end session, and a `now` inside the order window.
 
-    `now` has to be past the session close or the timing gate blocks the cycle,
-    which is the whole point of the gate: a selection made before the final
-    session closes is a partial-month signal wearing a month-end label.
+    Two gates have to be satisfied: the month's final session must have closed
+    (otherwise the signal is a partial month) and `now` must fall inside the frozen
+    execution window on the following session (otherwise no orders are submitted).
     """
     from qm import market_calendar as mcal
     from qm.features import build_panel
     panel = build_panel(px)
     panel = panel.join(naive_blend(panel))
     asof = panel.index.get_level_values("date").max()
-    after_close = mcal.session_close(asof) + pd.Timedelta(hours=1)
-    return panel, px, asof, after_close
+    # Inside the frozen execution window on the session after the signal session.
+    # Just-after-the-close is too early now: the window opens at 09:35 the next day.
+    start, _ = mcal.execution_window(
+        asof, start_local=cy.PAPER_RULES["execution_window_local"][0],
+        end_local=cy.PAPER_RULES["execution_window_local"][1],
+        tz=cy.PAPER_RULES["execution_tz"])
+    return panel, px, asof, start + pd.Timedelta(minutes=1)
 
 
 def test_full_cycle_runs_and_reconciles(cycle_inputs, tmp_path):
     panel, px, asof, after_close = cycle_inputs
-    broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=1_000_000.0)
+    broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=cy.PAPER_RULES["starting_cash"])
     r = cy.run_cycle("equal_weight", panel, px, asof, broker,
                      root=tmp_path, now=after_close)
     assert r.signals > 0 and r.orders > 0 and r.fills == r.orders
@@ -243,7 +248,7 @@ def test_signal_is_recorded_before_any_order(cycle_inputs, tmp_path):
     whatever happened to fill, and the forward evidence would be worthless.
     """
     panel, px, asof, after_close = cycle_inputs
-    broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=1_000_000.0)
+    broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=cy.PAPER_RULES["starting_cash"])
     cy.run_cycle("equal_weight", panel, px, asof, broker,
                  root=tmp_path, now=after_close)
     records = Ledger("equal_weight-v1", root=tmp_path).read()
@@ -256,7 +261,7 @@ def test_signal_is_recorded_before_any_order(cycle_inputs, tmp_path):
 
 def test_signal_records_the_data_it_was_computed_from(cycle_inputs, tmp_path):
     panel, px, asof, after_close = cycle_inputs
-    broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=1_000_000.0)
+    broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=cy.PAPER_RULES["starting_cash"])
     cy.run_cycle("equal_weight", panel, px, asof, broker,
                  root=tmp_path, now=after_close)
     signal = Ledger("equal_weight-v1", root=tmp_path).read("signal")[0]
@@ -269,13 +274,13 @@ def test_rerunning_a_cycle_does_not_double_the_book(cycle_inputs, tmp_path):
     """Re-running the same cycle must be a no-op, not a second round of buying."""
     panel, px, asof, after_close = cycle_inputs
     prices = px.loc[asof].dropna()
-    first = bk.SimBroker(prices=prices, cash=1_000_000.0)
+    first = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"])
     cy.run_cycle("equal_weight", panel, px, asof, first, root=tmp_path,
                  now=after_close)
     led = Ledger("equal_weight-v1", root=tmp_path)
     before = led.positions()
 
-    second = bk.SimBroker(prices=prices, cash=1_000_000.0)
+    second = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"])
     r2 = cy.run_cycle("equal_weight", panel, px, asof, second, root=tmp_path,
                       now=after_close)
     assert r2.orders == 0, "every order id was already in the ledger"
@@ -344,8 +349,9 @@ def test_gate_passes_once_closed_and_present():
 
 def test_cycle_submits_nothing_when_the_month_is_incomplete(cycle_inputs, tmp_path):
     panel, px, asof, after_close = cycle_inputs
-    broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=1_000_000.0)
-    before_close = after_close - pd.Timedelta(hours=3)
+    broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=cy.PAPER_RULES["starting_cash"])
+    from qm import market_calendar as mcal
+    before_close = mcal.session_close(asof) - pd.Timedelta(hours=1)
     r = cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path,
                      now=before_close)
     assert r.orders == 0 and r.fills == 0
@@ -358,17 +364,29 @@ def test_cycle_submits_nothing_when_the_month_is_incomplete(cycle_inputs, tmp_pa
 # -- per-asset tradability (item 3) --------------------------------------------
 
 
-def test_untradable_names_are_excluded_loudly_and_weights_renormalised(cycle_inputs, tmp_path):
+def test_untradable_weight_stays_in_cash_and_the_gap_is_reported(cycle_inputs, tmp_path):
+    """Frozen weights are preserved rather than renormalised.
+
+    Rescaling over the executable names would overweight them and produce a
+    different portfolio than the one specified. The unexecutable allocation is
+    left in cash and the intended-versus-achieved gap is reported.
+    """
     panel, px, asof, after_close = cycle_inputs
     prices = px.loc[asof].dropna()
     blocked = sorted(prices.index)[:3]
-    broker = bk.SimBroker(prices=prices, cash=1_000_000.0, not_tradable=tuple(blocked))
+    broker = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"],
+                          not_tradable=tuple(blocked))
     r = cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path,
                      now=after_close)
-    assert any("not tradable" in i for i in r.incidents)
-    assert not set(blocked) & set(r.snapshot["positions"]), "excluded names must not be held"
-    # Weights are renormalised over what remains, so cash is still deployed.
-    assert r.snapshot["cash"] < 1_000_000.0 * 0.02
+    assert any("stays in cash" in i for i in r.incidents)
+    assert not set(blocked) & set(r.snapshot["positions"])
+    # The excluded weight is NOT redistributed, so it shows up as idle cash.
+    start = cy.PAPER_RULES["starting_cash"]
+    n = r.signals + len(blocked)
+    expected_idle = len(blocked) / n
+    assert r.snapshot["cash"] / start > expected_idle * 0.5
+    assert r.snapshot["intended_names"] > r.snapshot["achieved_names"]
+    assert r.snapshot["intended_weight_held"] < 1.0
 
 
 def test_whole_share_only_names_are_rounded_and_the_shortfall_reported():
@@ -393,7 +411,7 @@ def test_fill_lost_to_a_dropped_connection_is_recovered_on_restart(cycle_inputs,
 
     # First attempt: the venue accepts and fills everything, but the fill for
     # `victim` never reaches us.
-    flaky = bk.SimBroker(prices=prices, cash=1_000_000.0,
+    flaky = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"],
                          drop_after_accept=(victim,))
     cy.run_cycle("equal_weight", panel, px, asof, flaky, root=tmp_path, now=after_close)
     led = Ledger("equal_weight-v1", root=tmp_path)
@@ -413,7 +431,7 @@ def test_fill_lost_to_a_dropped_connection_is_recovered_on_restart(cycle_inputs,
 def test_recovery_does_not_duplicate_an_already_recorded_fill(cycle_inputs, tmp_path):
     panel, px, asof, after_close = cycle_inputs
     prices = px.loc[asof].dropna()
-    broker = bk.SimBroker(prices=prices, cash=1_000_000.0)
+    broker = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"])
     cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path, now=after_close)
     led = Ledger("equal_weight-v1", root=tmp_path)
     before = led.positions()
@@ -424,25 +442,41 @@ def test_recovery_does_not_duplicate_an_already_recorded_fill(cycle_inputs, tmp_
 # -- independent attestation ---------------------------------------------------
 
 
-def test_selection_is_attested_against_an_independent_clock(cycle_inputs, tmp_path):
-    """Our sequence numbers only order writes in our own file.
+def test_integrity_record_is_local_and_says_so(cycle_inputs, tmp_path):
+    """It is a tamper-check on our own file, not independent evidence.
 
-    The attestation records the selection's content hash together with the venue's
-    server time, read before any order is submitted, so a third party can check that
-    the selection existed before the venue saw an order.
+    We control the digest, the clock value we copied down, and the file they sit in,
+    so their association is ours to assert. The record must label itself as local and
+    must not carry an external receipt it does not have.
     """
     panel, px, asof, after_close = cycle_inputs
-    broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=1_000_000.0,
+    broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=cy.PAPER_RULES["starting_cash"],
                           now=after_close)
     cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path, now=after_close)
     led = Ledger("equal_weight-v1", root=tmp_path)
     signal = led.read("signal")[0]
-    att = led.read("attestation")[0]
-    assert att["digest"] == signal["digest"], "the hash must cover the recorded selection"
-    assert att["broker_time_before_orders"] == str(after_close)
-    assert att["seq"] < min(r["seq"] for r in led.read("order"))
-    # The digest must not leak the holdings it commits to.
-    assert not any(t in att["digest"] for t in list(signal["weights"])[:3])
+    rec = led.read("integrity")[0]
+    assert rec["digest"] == signal["digest"], "the hash must cover the recorded selection"
+    assert rec["evidence_class"] == "local"
+    assert rec["external_receipt"] is None, "no receipt exists, so none may be claimed"
+    assert "does not independently establish" in rec["limitation"]
+    assert rec["venue_clock_as_read"] == str(after_close)
+    assert rec["seq"] < min(r["seq"] for r in led.read("order"))
+    assert not any(t in rec["digest"] for t in list(signal["weights"])[:3])
+
+
+def test_digest_detects_an_edited_selection(cycle_inputs, tmp_path):
+    """What the local record is actually good for: catching a later edit."""
+    panel, px, asof, after_close = cycle_inputs
+    broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=cy.PAPER_RULES["starting_cash"],
+                          now=after_close)
+    cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path, now=after_close)
+    led = Ledger("equal_weight-v1", root=tmp_path)
+    signal = led.read("signal")[0]
+    tampered = {k: signal[k] for k in ("asof", "strategy", "n_names", "weights", "data")}
+    first = sorted(tampered["weights"])[0]
+    tampered["weights"][first] += 0.01
+    assert cy.signal_digest(tampered) != signal["digest"]
 
 
 def test_digest_changes_if_the_selection_changes():
@@ -450,3 +484,93 @@ def test_digest_changes_if_the_selection_changes():
     b = cy.signal_digest({"weights": {"AAA": 0.6, "BBB": 0.4}})
     assert a != b
     assert a == cy.signal_digest({"weights": {"BBB": 0.5, "AAA": 0.5}}), "order-independent"
+
+
+# -- execution window ----------------------------------------------------------
+
+
+def test_execution_window_is_on_the_session_after_the_signal():
+    from qm import market_calendar as mcal
+    sig = pd.Timestamp("2026-11-30")
+    assert mcal.next_session(sig) == pd.Timestamp("2026-12-01")
+    start, end = mcal.execution_window(sig)
+    assert str(start) == "2026-12-01 14:35:00+00:00"   # 09:35 New York
+    assert str(end) == "2026-12-01 14:45:00+00:00"
+
+
+def test_execution_window_is_clipped_to_an_early_close():
+    """A window must never land after the market has shut."""
+    from qm import market_calendar as mcal
+    start, end = mcal.execution_window(pd.Timestamp("2026-11-25"),
+                                       start_local="09:35", end_local="09:45")
+    close = mcal.session_close(pd.Timestamp("2026-11-27"))
+    assert end <= close
+    # And a window deliberately set after an early close collapses onto it.
+    late_start, late_end = mcal.execution_window(pd.Timestamp("2026-11-25"),
+                                                 start_local="14:00", end_local="15:00")
+    assert late_start == close and late_end == close
+
+
+def test_window_state_transitions():
+    from qm import market_calendar as mcal
+    sig = pd.Timestamp("2026-11-30")
+    start, end = mcal.execution_window(sig)
+    assert mcal.window_state(sig, now=start - pd.Timedelta(minutes=1))[0] == "early"
+    assert mcal.window_state(sig, now=start)[0] == "open"
+    assert mcal.window_state(sig, now=end)[0] == "open"
+    assert mcal.window_state(sig, now=end + pd.Timedelta(seconds=1))[0] == "missed"
+
+
+def _window_now(asof, offset):
+    from qm import market_calendar as mcal
+    start, _ = mcal.execution_window(
+        asof, start_local=cy.PAPER_RULES["execution_window_local"][0],
+        end_local=cy.PAPER_RULES["execution_window_local"][1],
+        tz=cy.PAPER_RULES["execution_tz"])
+    return start + offset
+
+
+def test_cycle_waits_when_the_window_has_not_opened(cycle_inputs, tmp_path):
+    panel, px, asof, _ = cycle_inputs
+    broker = bk.SimBroker(prices=px.loc[asof].dropna(),
+                          cash=cy.PAPER_RULES["starting_cash"])
+    r = cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path,
+                     now=_window_now(asof, -pd.Timedelta(hours=2)))
+    assert r.orders == 0 and any("has not opened" in i for i in r.incidents)
+    assert Ledger("equal_weight-v1", root=tmp_path).read("order") == []
+
+
+def test_missed_window_submits_nothing_and_retains_holdings(cycle_inputs, tmp_path):
+    """The frozen policy: no new orders, keep what we hold, record it, still report."""
+    panel, px, asof, _ = cycle_inputs
+    prices = px.loc[asof].dropna()
+    broker = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"])
+    r = cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path,
+                     now=_window_now(asof, pd.Timedelta(days=4)))
+    assert r.orders == 0 and r.fills == 0
+    assert any("has passed" in i for i in r.incidents)
+    led = Ledger("equal_weight-v1", root=tmp_path)
+    assert led.read("order") == [], "a late restart must not initiate missed trades"
+    assert led.positions().empty, "nothing held, and nothing bought late"
+    # The month is still accounted for: a snapshot and a reconcile were written.
+    assert led.read("snapshot") and led.read("reconcile")
+    assert led.verify() == []
+
+
+def test_missed_window_still_recovers_an_interrupted_submission(cycle_inputs, tmp_path):
+    """Interrupted execution is finished even after the window closes."""
+    panel, px, asof, after_close = cycle_inputs
+    prices = px.loc[asof].dropna()
+    victim = sorted(prices.index)[0]
+    flaky = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"],
+                         drop_after_accept=(victim,))
+    cy.run_cycle("equal_weight", panel, px, asof, flaky, root=tmp_path,
+                 now=_window_now(asof, pd.Timedelta(minutes=1)))
+    led = Ledger("equal_weight-v1", root=tmp_path)
+    assert victim not in led.positions().index
+
+    r2 = cy.run_cycle("equal_weight", panel, px, asof, flaky, root=tmp_path,
+                      now=_window_now(asof, pd.Timedelta(days=4)))
+    assert any("recovered" in i for i in r2.incidents)
+    assert victim in led.positions().index
+    assert r2.orders == 0, "recovery must not become a late rebalance"

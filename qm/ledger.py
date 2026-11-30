@@ -45,7 +45,8 @@ SCHEMA_VERSION = 1
 KINDS = (
     "open",          # ledger created: starting cash, strategy version, rules hash
     "signal",        # timestamped selection and target weights, before any order
-    "attestation",   # selection hash plus an independent clock, before orders
+    "integrity",     # LOCAL integrity record: selection hash + clocks. Not
+                     # independent evidence; see the note in qm/cycle.py.
     "qualification", # a note on what earlier entries do and do not establish
     "order",         # intent submitted to the broker
     "fill",          # broker-reported execution

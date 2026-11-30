@@ -45,7 +45,17 @@ PAPER_RULES: dict[str, Any] = {
     "universe": "point-in-time S&P 500 members",
     "selection": "top 10% by score, equal weight",
     "rebalance": "monthly, on the last available trading day",
+    "signal_source": "validated prices from the completed month's final exchange session",
     "execution": "market orders, fractional shares to 4dp",
+    "execution_session": "the first trading session after the signal session",
+    "execution_window_local": ("09:35", "09:45"),
+    "execution_tz": "America/New_York",
+    "missed_window_policy": ("submit no new rebalance orders; retain existing holdings, "
+                             "or cash for a new portfolio; record the incident; include "
+                             "the month in subsequent performance reporting"),
+    "outstanding_order_policy": ("cancel anything still unfilled when the window closes, "
+                                 "then reconcile; a restart days later must not initiate "
+                                 "the missed trades"),
     "share_precision": 4,
     "top_frac": 0.10,
     "starting_cash": 100_000.0,
@@ -206,6 +216,10 @@ def reconcile(ours: pd.Series, theirs: pd.Series, tolerance: float = 1e-6) -> di
     }
 
 
+def prices_for(px: pd.DataFrame, asof: pd.Timestamp) -> pd.Series:
+    return px.loc[asof].dropna()
+
+
 def recover_interrupted(led: Ledger, broker: bk.Broker, version: str, cycle: str,
                         targets: pd.Series) -> list[str]:
     """Write fills the venue holds that our ledger is missing.
@@ -282,6 +296,49 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
             led.append("incident", {"severity": "abort", "problem": why}, cycle=cycle)
             return CycleResult(strategy, cycle, 0, 0, 0, [why], {}, {})
 
+    # The execution window. Orders go in a fixed slot on the session AFTER the
+    # signal session, so the signal uses only completed-month prices and execution
+    # is at a time frozen in advance rather than whenever the script happens to run.
+    if require_closed_month:
+        state, win_start, win_end = mcal.window_state(
+            asof, now=now,
+            start_local=PAPER_RULES["execution_window_local"][0],
+            end_local=PAPER_RULES["execution_window_local"][1],
+            tz=PAPER_RULES["execution_tz"])
+        if state != "open":
+            if state == "early":
+                why = (f"execution window {win_start:%Y-%m-%d %H:%M %Z} to "
+                       f"{win_end:%H:%M %Z} has not opened yet")
+                severity = "info"
+            else:
+                why = (f"execution window {win_start:%Y-%m-%d %H:%M %Z} to "
+                       f"{win_end:%H:%M %Z} has passed; per the frozen policy no new "
+                       f"rebalance orders are submitted, holdings are retained, and "
+                       f"{cycle} is still included in performance reporting")
+                severity = "alert"
+            # Outstanding orders are still looked up and reconciled: an interrupted
+            # execution must be finished even when the window has closed.
+            recovered = recover_interrupted(led, broker, version, cycle,
+                                            target_weights(panel, asof, strategy,
+                                                           PAPER_RULES["top_frac"]))
+            if recovered:
+                rec_msg = (f"recovered {len(recovered)} fills after the window state "
+                           f"was {state}")
+                incidents.append(rec_msg)
+                led.append("incident", {"severity": "alert", "problem": rec_msg,
+                                        "client_order_ids": recovered}, cycle=cycle)
+            led.append("incident", {"severity": severity, "problem": why,
+                                    "window_state": state,
+                                    "policy": PAPER_RULES["missed_window_policy"]},
+                       cycle=cycle)
+            log.warning("cycle %s %s for %s: %s", cycle, state, strategy, why)
+            snap = led.snapshot(prices_for(px, asof))
+            led.append("snapshot", snap, cycle=cycle)
+            rec = reconcile(led.positions(), broker.positions())
+            led.append("reconcile", rec, cycle=cycle)
+            return CycleResult(strategy, cycle, 0, 0, len(recovered),
+                               [why] + incidents, snap, rec)
+
     prices = px.loc[asof].dropna()
     targets = target_weights(panel, asof, strategy, PAPER_RULES["top_frac"])
     if len(targets) < PAPER_RULES["min_names"]:
@@ -304,25 +361,37 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
         "digest": digest,
     }, cycle=cycle)
 
-    # Our own sequence numbers only prove the order of writes in our own file. An
-    # independent clock is better evidence that the selection existed before any
-    # order did, so the broker's server time is read and recorded against the
-    # selection's content hash BEFORE submission. The broker also timestamps the
-    # orders it receives, so the two can be compared later by a third party.
-    attested = None
+    # A LOCAL integrity record, and no more than that.
+    #
+    # What it does: binds a content hash of the selection to the venue clock and our
+    # own clock, written before any order exists, so a later edit to the recorded
+    # weights is detectable by recomputing the digest.
+    #
+    # What it does NOT do: establish independently that the selection preceded the
+    # orders. We control the digest, the clock value we copied down, and the file
+    # they sit in, so their association is ours to assert. Reading the venue clock
+    # proves only that we read a clock. Independent evidence needs an external
+    # receipt binding this exact digest to a time -- an RFC 3161 timestamp authority
+    # or equivalent -- which is NOT implemented. `external_receipt` stays null until
+    # one is implemented and exercised, and the claim stays "local" until then.
+    venue_clock = None
     try:
-        attested = broker.clock()
-    except Exception as exc:  # noqa: BLE001 - attestation is evidence, not control flow
+        venue_clock = broker.clock()
+    except Exception as exc:  # noqa: BLE001 - evidence gathering, not control flow
         led.append("incident", {"severity": "warn",
-                                "problem": f"could not read the broker clock: {exc}"},
+                                "problem": f"could not read the venue clock: {exc}"},
                    cycle=cycle)
-    led.append("attestation", {
+    led.append("integrity", {
         "digest": digest,
-        "source": type(broker).__name__,
-        "broker_time_before_orders": None if attested is None else str(attested),
-        "local_time_before_orders": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "note": "digest covers the selection only, so it can be published without "
-                "revealing the holdings",
+        "digest_algorithm": "sha256 over the canonical JSON selection",
+        "evidence_class": "local",
+        "venue_clock_as_read": None if venue_clock is None else str(venue_clock),
+        "venue_clock_source": type(broker).__name__,
+        "local_clock": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "external_receipt": None,
+        "limitation": "self-recorded; does not independently establish that the "
+                      "selection preceded submission. An external timestamp receipt "
+                      "over this digest would; none exists yet.",
     }, cycle=cycle)
 
     # Recover anything the venue accepted that we never recorded. The failure this
@@ -337,8 +406,29 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
                                 "client_order_ids": recovered}, cycle=cycle)
 
     held = led.positions()
-    acct = broker.account()
-    equity = float(acct.get("equity") or led.cash())
+
+    # Size from OUR ledger, not the venue. The ledger is the system of record, so
+    # using the venue equity to size while accounting from the ledger lets the two
+    # diverge: a test with a 1,000,000 venue balance against a 100,000 ledger drove
+    # ledger cash to -820,374. The venue number is reconciled, not trusted.
+    own = led.snapshot(prices)
+    equity = float(own.get("equity", led.cash()))
+    venue_equity = None
+    try:
+        venue_equity = float(broker.account().get("equity"))
+    except Exception as exc:  # noqa: BLE001
+        led.append("incident", {"severity": "warn",
+                                "problem": f"could not read the venue account: {exc}"},
+                   cycle=cycle)
+    if venue_equity is not None and equity > 0:
+        drift = abs(venue_equity - equity) / equity
+        if drift > 0.01:
+            msg = (f"venue equity {venue_equity:,.2f} differs from our ledger "
+                   f"{equity:,.2f} by {drift:.1%}; sizing uses the ledger")
+            incidents.append(msg)
+            led.append("incident", {"severity": "alert", "problem": msg,
+                                    "venue_equity": venue_equity,
+                                    "ledger_equity": equity}, cycle=cycle)
     # Fractional support is per-asset at Alpaca, so ask before assuming. A name the
     # venue will not trade is excluded loudly, and a whole-share-only name is rounded
     # with the shortfall reported -- never silently dropped, which is the mistake
@@ -352,17 +442,27 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
                    cycle=cycle)
     blocked = sorted(t for t, a in status.items() if not a.tradable)
     whole_only = sorted(t for t, a in status.items() if a.tradable and not a.fractionable)
+    intended = targets.copy()
     if blocked:
         lost = float(targets.reindex(blocked).sum())
-        msg = (f"{len(blocked)} target names are not tradable at the venue "
-               f"({lost:.1%} of intended weight): {', '.join(blocked[:8])}")
+        # The frozen target weights are preserved. Renormalising over what remains
+        # would quietly overweight the executable names and produce a different
+        # portfolio than the one specified, so the unexecutable allocation is left
+        # in cash and the intended-versus-achieved gap is reported instead. A
+        # broker-eligible universe is a legitimate alternative specification, but it
+        # needs its own version string and the same treatment for the benchmark.
+        msg = (f"{len(blocked)} target names are not tradable at the venue; "
+               f"{lost:.1%} of intended weight stays in cash rather than being "
+               f"redistributed: {', '.join(blocked[:8])}")
         incidents.append(msg)
         led.append("incident", {"severity": "alert", "problem": msg,
-                                "tickers": blocked}, cycle=cycle)
+                                "tickers": blocked,
+                                "intended_weight_unexecutable": lost,
+                                "policy": "preserve frozen weights, hold the "
+                                          "difference in cash"}, cycle=cycle)
         targets = targets.drop(index=blocked)
         if not len(targets):
             return CycleResult(strategy, cycle, 0, 0, 0, incidents, {}, {})
-        targets = targets / targets.sum()
 
     investable = equity * (1.0 - PAPER_RULES["cash_buffer"])
     orders, notes = plan_orders(targets, prices, investable, held, version, cycle,
@@ -387,6 +487,21 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
         led.append("incident", {"severity": "warn", "problem": msg}, cycle=cycle)
 
     snap = led.snapshot(prices)
+    # Intended versus achieved, so the gap is a reported number rather than a
+    # silent difference between the specification and the book.
+    achieved_value = {t: float(q) * float(prices.get(t, float("nan")))
+                      for t, q in led.positions().items()}
+    total = sum(v for v in achieved_value.values() if v == v)
+    achieved_w = {t: v / total for t, v in achieved_value.items() if total > 0 and v == v}
+    gap = {t: round(float(intended.get(t, 0.0)) - achieved_w.get(t, 0.0), 6)
+           for t in sorted(set(intended.index) | set(achieved_w))}
+    snap = snap | {
+        "intended_names": int(len(intended)),
+        "achieved_names": int(len(achieved_w)),
+        "intended_weight_held": round(float(sum(
+            intended.get(t, 0.0) for t in achieved_w)), 6),
+        "largest_weight_gaps": dict(sorted(gap.items(), key=lambda kv: -abs(kv[1]))[:10]),
+    }
     led.append("snapshot", snap, cycle=cycle)
     rec = reconcile(led.positions(), broker.positions())
     led.append("reconcile", rec, cycle=cycle)
