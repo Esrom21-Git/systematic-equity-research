@@ -8,7 +8,7 @@ It supersedes the thresholds in [PREREGISTRATION.md](PREREGISTRATION.md) for thi
 evaluation. That file described a single definitive run; the data audit showed the data
 cannot support one, so this is scoped as **exploratory** instead.
 
-Frozen at commit: `__________`     Date: `__________`
+Frozen at commit: `ac1fc6a` (the commit that introduced this file)     Date: 2026-11-30
 
 ## Why this is exploratory and not definitive
 
