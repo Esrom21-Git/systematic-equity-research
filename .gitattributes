@@ -1,0 +1,6 @@
+# Normalise line endings so diffs and data fingerprints are reproducible across machines.
+* text=auto eol=lf
+
+# Vendored third-party files must stay byte-identical to upstream, so no conversion.
+# CREDITS.md claims the S&P 500 CSV is copied unmodified; this is what keeps that true.
+qm/vendor/** -text

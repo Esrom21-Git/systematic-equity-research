@@ -1,0 +1,24 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: pytest
+      # Score with both forecasters first so `research` exercises the comparison path.
+      - run: qm kronos --demo --forecaster both --months 14
+      - run: qm research --demo --no-save
+      # Exercise the baseline gate, the other model kind and the after-tax table.
+      - run: qm research --demo --no-save --model-kind ridge --tax-short 0.35 --tax-long 0.15
+      - run: qm factor-lab --demo --no-log

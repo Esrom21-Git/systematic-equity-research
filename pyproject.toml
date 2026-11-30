@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quant-momentum"
+version = "0.2.0"
+description = "Honest equity momentum research: point-in-time universe, factor lab, walk-forward ML, Kronos signal."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Proprietary (private research)" }
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "scikit-learn>=1.4",
+    "pyarrow>=15",
+]
+
+[project.optional-dependencies]
+data = ["yfinance>=0.2.40", "lxml>=5"]
+openbb = ["openbb>=4"]
+kronos = ["torch>=2.0", "einops>=0.8", "huggingface_hub>=0.33", "safetensors>=0.6", "tqdm"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+qm = "qm.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["qm*"]
+
+[tool.setuptools.package-data]
+qm = ["vendor/*.csv", "vendor/kronos/LICENSE"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+# Vendored upstream code is kept byte-identical where possible; do not lint it.
+extend-exclude = ["qm/vendor/kronos"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "NPY"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
