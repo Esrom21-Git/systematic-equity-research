@@ -13,11 +13,15 @@ indefinitely. Comparing the two pre-tax flatters the active strategy. Pass a
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import pandas as pd
 
 from . import stats
 from .config import TaxConfig
+
+log = logging.getLogger(__name__)
 
 
 class _TaxBook:
@@ -112,19 +116,46 @@ class _TaxBook:
         return sum(self.value.values()) - sum(self.basis.values())
 
 
-def backtest(panel: pd.DataFrame, score: pd.Series, top_frac: float = 0.10,
-             cost_bps: float = 10.0, max_price: float | None = None,
-             tax: TaxConfig | None = None) -> pd.Series:
+def eligible(panel: pd.DataFrame, score: pd.Series,
+             max_price: float | None = None) -> pd.DataFrame:
+    """Rows a strategy may hold in a given month: price, forward return and a score.
+
+    Both the strategy and the benchmark must be built from the same eligibility set,
+    or the comparison is not like for like. On the current data the two sets happen to
+    coincide, because `build_panel` already requires a complete feature row, but that
+    is a property of this data rather than a guarantee -- so the set is computed once
+    here and shared rather than re-derived in each function.
+    """
     df = panel[["fwd_ret", "price"]].join(score.rename("score"), how="inner").dropna()
     if max_price is not None:
         df = df[df["price"] < max_price]
+    return df
+
+
+def backtest(panel: pd.DataFrame, score: pd.Series, top_frac: float = 0.10,
+             cost_bps: float = 10.0, max_price: float | None = None,
+             tax: TaxConfig | None = None) -> pd.Series:
+    df = eligible(panel, score, max_price)
     rets: dict[pd.Timestamp, float] = {}
     turnovers: list[float] = []
+    vanished_positions = 0
+    vanished_weight = 0.0
     prev = pd.Series(dtype=float)
     book = _TaxBook(tax) if tax is not None else None
     nav = 1.0
     for d, g in df.groupby(level="date"):
         g = g.droplevel("date")
+        # A name we hold that is no longer eligible has vanished rather than been
+        # sold. Treating that as a costless exit would quietly skip the delisting,
+        # so it is counted and surfaced; a non-zero count makes the result
+        # inconclusive rather than merely approximate.
+        gone = prev.index.difference(g.index)
+        if len(gone):
+            vanished_positions += len(gone)
+            vanished_weight += float(prev.loc[gone].sum())
+            log.warning("%s: %d held names left the eligible set (%.1f%% of the book); "
+                        "their exit is unpriced", d.date(), len(gone),
+                        100 * float(prev.loc[gone].sum()))
         n = max(1, int(len(g) * top_frac))
         w = pd.Series(1.0 / n, index=g["score"].nlargest(n).index)
         turnover = w.subtract(prev, fill_value=0).abs().sum()
@@ -140,6 +171,8 @@ def backtest(panel: pd.DataFrame, score: pd.Series, top_frac: float = 0.10,
     # One-way turnover per month, averaged: the driver of both costs and tax.
     out.attrs["turnover"] = float(np.mean(turnovers)) if turnovers else float("nan")
     out.attrs["names_held"] = int(len(prev))
+    out.attrs["vanished_positions"] = vanished_positions
+    out.attrs["vanished_weight"] = vanished_weight
     if book is not None:
         out.attrs["tax_paid"] = book.tax_paid
         out.attrs["deferred_gain"] = book.deferred_gain
@@ -160,12 +193,21 @@ def long_short(panel: pd.DataFrame, col: str, quantile: float = 0.2) -> pd.Serie
 
 
 def equal_weight(panel: pd.DataFrame, max_price: float | None = None,
-                 tax: TaxConfig | None = None) -> pd.Series:
+                 tax: TaxConfig | None = None,
+                 universe: pd.DataFrame | None = None) -> pd.Series:
     """The benchmark. With `tax`, it still pays tax on the drift of index membership,
-    but it never sells to rebalance, which is most of the point."""
-    df = panel.dropna(subset=["fwd_ret"])
-    if max_price is not None:
-        df = df[df["price"] < max_price]
+    but it never sells to rebalance, which is most of the point.
+
+    `universe` forces the benchmark onto exactly the rows a strategy was eligible
+    for, so the two are measured on the same names in the same months. Pass it
+    whenever the two are being compared.
+    """
+    if universe is not None:
+        df = universe
+    else:
+        df = panel.dropna(subset=["fwd_ret"])
+        if max_price is not None:
+            df = df[df["price"] < max_price]
     if tax is None:
         return df.groupby(level="date")["fwd_ret"].mean()
 
@@ -201,6 +243,8 @@ def summarize(r: pd.Series, name: str) -> dict:
     }
     if "turnover" in attrs:
         out["turnover"] = attrs["turnover"]
+    if attrs.get("vanished_positions"):
+        out["vanished"] = attrs["vanished_positions"]
     if "tax_paid" in attrs:
         out["tax_paid"] = attrs["tax_paid"]
         out["deferred"] = attrs["deferred_gain"]

@@ -114,3 +114,72 @@ def test_config_exposes_tax_and_defaults_to_off():
     assert not ResearchConfig().tax().active
     assert ResearchConfig(tax_short=0.35).tax().active
     assert ResearchConfig(tax_short=0.35).tax().short_rate == 0.35
+
+
+# -- eligibility and vanishing holdings ---------------------------------------
+#
+# On the real 10-year data neither of these fires: names are either fully present
+# or fully absent, so the strategy and benchmark eligibility sets coincide exactly
+# and no held name ever leaves mid-hold. These tests construct the pathological
+# panel anyway, so a future data source that returns partial history is caught
+# loudly instead of quietly changing the numbers.
+
+
+def _toy_panel(months=6, tickers=("A", "B", "C", "D")):
+    dates = pd.date_range("2024-01-31", periods=months, freq="ME")
+    idx = pd.MultiIndex.from_product([dates, list(tickers)], names=["date", "ticker"])
+    n = len(idx)
+    # Returns vary by ticker, so dropping a name actually moves the equal-weight mean;
+    # a constant return would make the universe-forcing test unable to detect anything.
+    panel = pd.DataFrame({
+        "fwd_ret": [0.01 * (1 + i % len(tickers)) for i in range(n)],
+        "price": [100.0] * n,
+        "score": [float(i % len(tickers)) for i in range(n)],
+    }, index=idx)
+    return panel
+
+
+def test_eligibility_requires_price_return_and_score():
+    panel = _toy_panel()
+    rows = bt.eligible(panel, panel["score"])
+    assert len(rows) == len(panel)
+    holed = panel.copy()
+    holed.iloc[3, holed.columns.get_loc("fwd_ret")] = float("nan")
+    assert len(bt.eligible(holed, holed["score"])) == len(panel) - 1
+
+
+def test_max_price_filter_applies_to_eligibility():
+    panel = _toy_panel()
+    panel.loc[panel.index[0], "price"] = 500.0
+    assert len(bt.eligible(panel, panel["score"], max_price=200.0)) == len(panel) - 1
+
+
+def test_vanishing_holding_is_counted_not_silently_dropped():
+    """A held name that leaves the eligible set must be surfaced."""
+    panel = _toy_panel(months=4)
+    # Drop ticker D entirely after the first month; it is the top score (3.0).
+    keep = ~((panel.index.get_level_values("ticker") == "D")
+             & (panel.index.get_level_values("date") > panel.index[0][0]))
+    holed = panel[keep]
+    r = bt.backtest(holed, holed["score"], top_frac=0.5)
+    assert r.attrs["vanished_positions"] >= 1, "the disappearance must be counted"
+    assert r.attrs["vanished_weight"] > 0
+    assert "vanished" in bt.summarize(r, "x")
+
+
+def test_no_vanishing_when_the_panel_is_complete():
+    panel = _toy_panel()
+    r = bt.backtest(panel, panel["score"], top_frac=0.5)
+    assert r.attrs["vanished_positions"] == 0
+    assert "vanished" not in bt.summarize(r, "x")
+
+
+def test_benchmark_can_be_forced_onto_the_strategy_universe():
+    """Same names, same months, or the comparison is not like for like."""
+    panel = _toy_panel()
+    panel.loc[panel.index[0], "price"] = 500.0  # excluded from the strategy by price
+    rows = bt.eligible(panel, panel["score"], max_price=200.0)
+    forced = bt.equal_weight(panel, universe=rows)
+    unforced = bt.equal_weight(panel)
+    assert len(forced) == rows.index.get_level_values("date").nunique()
+    assert not forced.equals(unforced), "forcing the universe must actually change it"
