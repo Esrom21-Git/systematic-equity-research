@@ -10,3 +10,4 @@ research/runs/
 .DS_Store
 .vscode/
 research/factor_log_demo.jsonl
+paper/demo/

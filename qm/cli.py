@@ -10,6 +10,8 @@ import pandas as pd
 
 from . import audit as au
 from . import backtest as bt
+from . import broker as bk
+from . import cycle as cy
 from . import evaluate as ev
 from . import stats
 from .config import FactorLabConfig, ResearchConfig
@@ -322,6 +324,62 @@ def cmd_evaluate(a: argparse.Namespace) -> None:
         print(f"Saved to {out}")
 
 
+def cmd_paper(a: argparse.Namespace) -> None:
+    """Run one monthly paper cycle for each tracked strategy."""
+    loaded = bk.load_env()
+    if loaded:
+        print(f"loaded {len(loaded)} variables from .env")
+    ok, why = bk.credentials_present()
+    print(f"Alpaca paper credentials: {why}")
+    if a.broker == "alpaca" and not ok:
+        raise SystemExit(
+            "Cannot use --broker alpaca without credentials. Copy .env.example to "
+            ".env and fill in your paper keys, or run with --broker sim.")
+
+    _, px, members = _load(a.demo, a.years, pit=True)
+    panel, asof = cy.prepare_panel(px, members)
+    print(f"selection date: {asof.date()}  ({px.shape[1]} tickers)")
+    stale = cy.check_staleness(px, px.index.max() if a.demo else None)
+    print(f"staleness: {stale if stale else 'prices are current'}")
+    print()
+
+    # Synthetic prices end when the generator says they do, so comparing them with
+    # the wall clock measures the fixture, not the pipeline. Demo runs also write to
+    # their own directory so they can never pollute the real forward record.
+    now = px.index.max() if a.demo else None
+    root = Path("paper/demo") if a.demo else None
+    if a.demo:
+        print("DEMO: synthetic data, staleness measured against the data's own end,")
+        print("      ledgers under paper/demo/ and not part of the forward record.")
+        print()
+    prices = px.loc[asof].dropna()
+    results = []
+    for strategy in sorted(cy.STRATEGIES):
+        broker = (bk.get_broker("alpaca") if a.broker == "alpaca"
+                  else bk.get_broker("sim", prices=prices,
+                                     cash=cy.PAPER_RULES["starting_cash"],
+                                     slippage_bps=cy.PAPER_RULES["slippage_bps"]))
+        r = cy.run_cycle(strategy, panel, px, asof, broker, root=root, now=now)
+        results.append(r)
+        print(f"-- {strategy} ({cy.version_for(strategy)}) cycle {r.cycle} --")
+        print(f"   selected {r.signals} names, {r.orders} orders, {r.fills} fills")
+        if r.snapshot:
+            print(f"   cash {r.snapshot['cash']:,.2f}  "
+                  f"equity {r.snapshot.get('equity', float('nan')):,.2f}  "
+                  f"positions {len(r.snapshot['positions'])}")
+        if r.reconciliation:
+            print(f"   reconciled {r.reconciliation['matched']}/"
+                  f"{r.reconciliation['names_checked']} positions")
+        for i in r.incidents:
+            print(f"   INCIDENT: {i}")
+        print(f"   ledger: {(root or Path('paper'))}/{cy.version_for(strategy)}/ledger.jsonl")
+        print()
+
+    total = sum(len(r.incidents) for r in results)
+    print(f"{len(results)} strategies, {total} incidents recorded.")
+    print("Our ledger is the system of record; the broker is reconciled against it.")
+
+
 def cmd_factor_lab(a: argparse.Namespace) -> None:
     _, px, members = _load(a.demo, a.years, not a.no_pit)
     cfg = FactorLabConfig()
@@ -416,6 +474,12 @@ def main(argv: list[str] | None = None) -> None:
     common(e)
     e.add_argument("--no-save", action="store_true")
     e.set_defaults(func=cmd_evaluate)
+
+    pp = sub.add_parser("paper", help="run one monthly paper-trading cycle")
+    common(pp)
+    pp.add_argument("--broker", choices=["sim", "alpaca"], default="sim",
+                    help="sim needs no credentials and no network (default)")
+    pp.set_defaults(func=cmd_paper)
 
     f = sub.add_parser("factor-lab", help="test candidate factors with multiple-testing control")
     common(f)

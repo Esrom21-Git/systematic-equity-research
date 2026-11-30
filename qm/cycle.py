@@ -1,0 +1,260 @@
+"""One monthly paper-trading cycle: select, plan, execute, reconcile, report.
+
+The ordering is the point. Selections and target weights are written to the ledger and
+flushed to disk *before* a single order exists, together with a fingerprint of the data
+they came from. If the process dies halfway through, what we intended is already
+durable and cannot be quietly rewritten to match what happened.
+
+Operational guards, each tied to a way a forward record goes wrong:
+
+- **Stale data.** Prices older than `MAX_STALE_BUSINESS_DAYS` abort the cycle before
+  any order. A signal from last month's prices is worse than no signal.
+- **Duplicate orders.** Every order id is derived from (version, cycle, ticker, side),
+  and any id already in the ledger is skipped. Re-running a cycle is therefore safe.
+- **Reconciliation.** Our positions are compared with the broker's every cycle, and a
+  mismatch is recorded as an incident rather than resolved by adopting their number.
+- **No invented fills.** An accepted-but-unfilled order stays an order. Reconciliation
+  is what closes the gap.
+
+Nothing here chooses a strategy or a parameter: those are frozen in `PAPER_RULES`.
+Changing any of them requires a new version string and therefore a new ledger.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from . import broker as bk
+from .features import build_panel, month_ends
+from .ledger import Ledger, client_order_id
+from .model import naive_blend
+from .runs import fingerprint
+
+log = logging.getLogger(__name__)
+
+# Frozen paper-trading rules. A change here means a new version and a new ledger.
+PAPER_RULES: dict[str, Any] = {
+    "universe": "point-in-time S&P 500 members",
+    "selection": "top 10% by score, equal weight",
+    "rebalance": "monthly, on the last available trading day",
+    "execution": "market orders, fractional shares to 4dp",
+    "share_precision": 4,
+    "top_frac": 0.10,
+    "starting_cash": 100_000.0,
+    "slippage_bps": 5.0,
+    # Invest slightly under full equity so slippage and commission cannot
+    # overdraw cash. Targeting 100% left every book about $50 short.
+    "cash_buffer": 0.005,
+    "min_names": 20,
+}
+STRATEGIES = {"mom_12_1": "mom_12_1", "blend": "blend", "equal_weight": None}
+VERSION_SUFFIX = "v1"
+MAX_STALE_BUSINESS_DAYS = 5
+# Below this the spread costs more than the rebalance is worth.
+MIN_TRADE_DOLLARS = 1.0
+
+
+def version_for(strategy: str) -> str:
+    return f"{strategy}-{VERSION_SUFFIX}"
+
+
+def cycle_id(asof: pd.Timestamp) -> str:
+    return asof.strftime("%Y-%m")
+
+
+@dataclass
+class CycleResult:
+    strategy: str
+    cycle: str
+    signals: int
+    orders: int
+    fills: int
+    incidents: list[str]
+    snapshot: dict[str, Any]
+    reconciliation: dict[str, Any]
+
+
+def check_staleness(px: pd.DataFrame, now: pd.Timestamp | None = None) -> str | None:
+    """Return a problem description if the price data is too old to trade on."""
+    now = now or pd.Timestamp.now(tz=None).normalize()
+    last = px.index.max()
+    gap = len(pd.bdate_range(last, now)) - 1
+    if gap > MAX_STALE_BUSINESS_DAYS:
+        return (f"prices end {last.date()}, {gap} business days before {now.date()}; "
+                f"limit is {MAX_STALE_BUSINESS_DAYS}")
+    return None
+
+
+def target_weights(panel: pd.DataFrame, asof: pd.Timestamp, strategy: str,
+                   top_frac: float) -> pd.Series:
+    """Equal weights over the top slice by score, or the whole universe for the benchmark.
+
+    Uses only rows dated `asof`, so nothing after the selection date can influence it.
+    """
+    rows = panel.xs(asof, level="date")
+    col = STRATEGIES[strategy]
+    if col is None:                      # the benchmark holds everything, equally
+        names = rows.index
+    else:
+        scores = rows[col].dropna()
+        n = max(1, int(len(scores) * top_frac))
+        names = scores.nlargest(n).index
+    if not len(names):
+        return pd.Series(dtype=float)
+    return pd.Series(1.0 / len(names), index=sorted(names))
+
+
+def plan_orders(targets: pd.Series, prices: pd.Series, equity: float,
+                held: pd.Series, version: str, cycle: str,
+                already: set[str]) -> tuple[list[bk.Order], list[str]]:
+    """Whole-share orders to move `held` towards `targets`. Skips duplicates."""
+    notes: list[str] = []
+    want: dict[str, float] = {}
+    unfunded = []
+    for ticker, weight in targets.items():
+        price = prices.get(ticker)
+        if price is None or pd.isna(price) or price <= 0:
+            notes.append(f"no usable price for {ticker}; not ordered")
+            continue
+        # Fractional shares, because whole-share rounding is an artefact of the
+        # rules rather than a real constraint: at $100k across ~500 equally
+        # weighted names each position is about $200, so every name priced above
+        # that would round to zero and the book would silently become a
+        # cheap-stock fund. Alpaca supports fractional quantities.
+        shares = round(equity * weight / float(price), PAPER_RULES["share_precision"])
+        if shares <= 0:
+            unfunded.append(ticker)
+            continue
+        want[ticker] = shares
+    if unfunded:
+        lost = float(targets.reindex(unfunded).sum())
+        notes.append(
+            f"{len(unfunded)} of {len(targets)} target names need more than "
+            f"{equity:,.0f} x weight for one whole share, so {lost:.1%} of intended "
+            f"weight is unheld; the book is biased towards cheaper names")
+
+    orders: list[bk.Order] = []
+    for ticker in sorted(set(want) | set(held.index)):
+        delta = want.get(ticker, 0.0) - float(held.get(ticker, 0.0))
+        price = float(prices.get(ticker, float("nan")))
+        # Skip trades too small to be worth the spread rather than too small to
+        # be a whole share.
+        if not np.isfinite(price) or abs(delta) * price < MIN_TRADE_DOLLARS:
+            continue
+        side = "buy" if delta > 0 else "sell"
+        oid = client_order_id(version, cycle, ticker, side)
+        if oid in already:
+            notes.append(f"{side} {ticker} already submitted this cycle; skipped")
+            continue
+        orders.append(bk.Order(ticker, side, abs(delta), oid))
+    return orders, notes
+
+
+def reconcile(ours: pd.Series, theirs: pd.Series, tolerance: float = 1e-6) -> dict:
+    """Compare our ledger positions with the broker's. Disagreement is an incident."""
+    idx = ours.index.union(theirs.index)
+    a = ours.reindex(idx).fillna(0.0)
+    b = theirs.reindex(idx).fillna(0.0)
+    diff = (a - b).abs()
+    bad = diff[diff > tolerance]
+    return {
+        "names_checked": int(len(idx)),
+        "matched": int((diff <= tolerance).sum()),
+        "mismatched": int(len(bad)),
+        "detail": {k: {"ours": float(a[k]), "broker": float(b[k])} for k in bad.index},
+    }
+
+
+def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
+              asof: pd.Timestamp, broker: bk.Broker,
+              root: Any = None, now: pd.Timestamp | None = None) -> CycleResult:
+    """Run one cycle for one strategy. Writes the decision before acting on it."""
+    if strategy not in STRATEGIES:
+        raise ValueError(f"unknown strategy {strategy!r}; expected {sorted(STRATEGIES)}")
+    version, cycle = version_for(strategy), cycle_id(asof)
+    led = Ledger(version) if root is None else Ledger(version, root=root)
+    if not led.path.exists():
+        led.open_ledger(PAPER_RULES["starting_cash"], PAPER_RULES | {"strategy": strategy})
+
+    incidents: list[str] = []
+    stale = check_staleness(px, now)
+    if stale:
+        led.append("incident", {"severity": "abort", "problem": stale}, cycle=cycle)
+        log.error("cycle %s aborted for %s: %s", cycle, strategy, stale)
+        return CycleResult(strategy, cycle, 0, 0, 0, [stale], {}, {})
+
+    prices = px.loc[asof].dropna()
+    targets = target_weights(panel, asof, strategy, PAPER_RULES["top_frac"])
+    if len(targets) < PAPER_RULES["min_names"]:
+        problem = (f"only {len(targets)} names selected, below the "
+                   f"{PAPER_RULES['min_names']} minimum")
+        led.append("incident", {"severity": "abort", "problem": problem}, cycle=cycle)
+        return CycleResult(strategy, cycle, len(targets), 0, 0, [problem], {}, {})
+
+    # The decision, written and flushed before any order exists.
+    led.append("signal", {
+        "asof": str(asof.date()),
+        "decided_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "strategy": strategy,
+        "n_names": int(len(targets)),
+        "weights": {k: round(float(v), 8) for k, v in targets.items()},
+        "data": fingerprint(px.loc[:asof]),
+    }, cycle=cycle)
+
+    held = led.positions()
+    acct = broker.account()
+    equity = float(acct.get("equity") or led.cash())
+    investable = equity * (1.0 - PAPER_RULES["cash_buffer"])
+    orders, notes = plan_orders(targets, prices, investable, held, version, cycle,
+                                led.submitted_order_ids())
+    incidents += notes
+
+    for o in orders:
+        led.append("order", {"ticker": o.ticker, "side": o.side, "qty": o.qty,
+                             "client_order_id": o.client_order_id,
+                             "reference_price": float(prices.get(o.ticker, float("nan")))},
+                   cycle=cycle)
+
+    fills = broker.submit(orders) if orders else []
+    for f in fills:
+        led.append("fill", {"ticker": f.ticker, "side": f.side, "qty": f.qty,
+                            "price": f.price, "commission": f.commission,
+                            "client_order_id": f.client_order_id}, cycle=cycle)
+    unfilled = len(orders) - len(fills)
+    if unfilled:
+        msg = f"{unfilled} of {len(orders)} orders did not fill"
+        incidents.append(msg)
+        led.append("incident", {"severity": "warn", "problem": msg}, cycle=cycle)
+
+    snap = led.snapshot(prices)
+    led.append("snapshot", snap, cycle=cycle)
+    rec = reconcile(led.positions(), broker.positions())
+    led.append("reconcile", rec, cycle=cycle)
+    if rec["mismatched"]:
+        msg = f"{rec['mismatched']} positions disagree with the broker"
+        incidents.append(msg)
+        led.append("incident", {"severity": "alert", "problem": msg,
+                                "detail": rec["detail"]}, cycle=cycle)
+
+    problems = led.verify()
+    if problems:
+        incidents += [f"ledger integrity: {p}" for p in problems]
+
+    return CycleResult(strategy, cycle, len(targets), len(orders), len(fills),
+                       incidents, snap, rec)
+
+
+def prepare_panel(px: pd.DataFrame, members: pd.DataFrame) -> tuple[pd.DataFrame, pd.Timestamp]:
+    """Panel with the paper strategies' columns, plus the latest selection date."""
+    panel = build_panel(px, members)
+    panel = panel.join(naive_blend(panel))
+    asof = month_ends(px).max()
+    if asof not in panel.index.get_level_values("date"):
+        asof = panel.index.get_level_values("date").max()
+    return panel, asof
