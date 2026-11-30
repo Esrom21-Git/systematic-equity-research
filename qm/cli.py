@@ -10,6 +10,7 @@ import pandas as pd
 
 from . import audit as au
 from . import backtest as bt
+from . import evaluate as ev
 from . import stats
 from .config import FactorLabConfig, ResearchConfig
 from .data import CACHE, close_matrix, demo_ohlcv, load_ohlcv
@@ -239,6 +240,70 @@ def cmd_audit(a: argparse.Namespace) -> None:
         raise SystemExit(2)
 
 
+def cmd_evaluate(a: argparse.Namespace) -> None:
+    """Run the frozen exploratory evaluation (research/FREEZE.md). Holdout stays sealed."""
+    if a.demo:
+        raise SystemExit("evaluate is for real data only; the frozen windows are "
+                         "calendar dates that synthetic data does not cover")
+    _, px, members = _load(False, a.years, pit=True)
+    panel = ev.prepare(px, members)
+    print("Frozen exploratory evaluation (research/FREEZE.md).")
+    print("The sealed holdout is NOT examined here.")
+    print()
+    results = {}
+    for label, span in (("PRIMARY development", ev.PRIMARY),
+                        ("SECONDARY development (preliminary)", ev.SECONDARY)):
+        r = ev.evaluate_window(panel, px, span, label)
+        results[label] = r
+        print("=" * 78)
+        print(f"{label}: {r['span']}  ({r['months']} months)")
+        print(f"member coverage: min {r['coverage_min']:.1%}, mean {r['coverage_mean']:.1%}")
+        print()
+        print("Absolute, after 10 bps turnover cost:")
+        print(r["absolute"].to_string(index=False))
+        print()
+        print("Benchmark-relative (equal weight, identical universe):")
+        print(r["excess"].to_string())
+        print()
+        print("Sharpe vs cost assumption:")
+        print(r["cost_ladder"].to_string())
+        print()
+        print(f"trials: raw {r['n_raw']}, correlation-adjusted effective "
+              f"{r['n_effective']} (DSR shown both ways)")
+        if r["inconclusive"]:
+            print("INCONCLUSIVE:")
+            for m in r["inconclusive"]:
+                print(f"  - {m}")
+        print()
+        print("Tax sensitivities (same treatment applied to the benchmark):")
+        print(r["tax"].to_string(index=False))
+        print()
+
+    print("=" * 78)
+    print("VERDICT, using wording fixed in the freeze before these numbers existed:")
+    print(ev.describe(results["PRIMARY development"],
+                      results["SECONDARY development (preliminary)"]))
+    print()
+    print("Limitations that apply to every number above:")
+    print("  - qm audit returned BLOCKED: 115 of 721 tickers return no data, including")
+    print("    SIVB and FRC, two banks that failed in 2023")
+    print("  - member coverage is incomplete and rises over time; see")
+    print("    research/coverage_by_month.csv")
+    print("  - this cannot establish that the strategy beats its benchmark")
+
+    if not a.no_save:
+        tables = {}
+        for label, r in results.items():
+            key = label.split()[0].lower()
+            tables[f"{key}_absolute"] = r["absolute"]
+            tables[f"{key}_excess"] = r["excess"]
+            tables[f"{key}_cost_ladder"] = r["cost_ladder"]
+            tables[f"{key}_tax"] = r["tax"]
+        out = save_run("evaluate", {"years": a.years, "freeze": "ac1fc6a"}, px, tables)
+        print()
+        print(f"Saved to {out}")
+
+
 def cmd_factor_lab(a: argparse.Namespace) -> None:
     _, px, members = _load(a.demo, a.years, not a.no_pit)
     cfg = FactorLabConfig()
@@ -328,6 +393,11 @@ def main(argv: list[str] | None = None) -> None:
     d.add_argument("--refresh", action="store_true", help="re-download instead of using cache")
     d.add_argument("--no-save", action="store_true")
     d.set_defaults(func=cmd_audit)
+
+    e = sub.add_parser("evaluate", help="run the frozen exploratory evaluation")
+    common(e)
+    e.add_argument("--no-save", action="store_true")
+    e.set_defaults(func=cmd_evaluate)
 
     f = sub.add_parser("factor-lab", help="test candidate factors with multiple-testing control")
     common(f)
