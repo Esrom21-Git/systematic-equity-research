@@ -222,8 +222,15 @@ def cmd_audit(a: argparse.Namespace) -> None:
         print(f"Requesting {len(requested)} tickers over {a.years} years ...")
         ohlcv = load_ohlcv(requested, a.years, refresh=a.refresh)
     px = close_matrix(ohlcv)
+    evaluated = None
+    if not a.demo:
+        from .features import build_panel
+        from .universe import membership_mask
+        months = month_ends(px)
+        panel = build_panel(px, membership_mask(months, list(px.columns)))
+        evaluated = panel.index.get_level_values('date').unique().sort_values()
     report = au.run_audit(requested, ohlcv, px, synthetic=a.demo,
-                          sampled=bool(a.limit))
+                          sampled=bool(a.limit), evaluated=evaluated)
     print()
     print(au.format_report(report))
     for name, table in report.tables.items():
@@ -284,12 +291,23 @@ def cmd_evaluate(a: argparse.Namespace) -> None:
     print(ev.describe(results["PRIMARY development"],
                       results["SECONDARY development (preliminary)"]))
     print()
+    # Measured here rather than written down, so these cannot go stale when the
+    # data changes underneath them.
+    from .corporate_actions import UNRECOVERABLE
+    requested = ever_members(pd.Timestamp.today() - pd.DateOffset(years=a.years))
+    missing = sorted(set(requested) - set(px.columns))
+    failures = [t for t in missing if "-100%" in UNRECOVERABLE.get(t, "")]
     print("Limitations that apply to every number above:")
-    print("  - qm audit returned BLOCKED: 115 of 721 tickers return no data, including")
-    print("    SIVB and FRC, two banks that failed in 2023")
-    print("  - member coverage is incomplete and rises over time; see")
-    print("    research/coverage_by_month.csv")
-    print("  - this cannot establish that the strategy beats its benchmark")
+    print(f"  - {len(missing)} of {len(requested)} index members return no data at all; "
+          f"their delisting returns are absent")
+    if failures:
+        print(f"    among them {', '.join(failures)}, which failed outright: their "
+              f"terminal loss is exactly the downside this book would have taken")
+    for label, r in results.items():
+        print(f"  - {label}: member coverage min {r['coverage_min']:.1%}, "
+              f"mean {r['coverage_mean']:.1%}")
+    print("  - see research/coverage_by_month.csv for coverage month by month")
+    print("  - preliminary: this cannot establish that the strategy beats its benchmark")
 
     if not a.no_save:
         tables = {}

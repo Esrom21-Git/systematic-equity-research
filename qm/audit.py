@@ -131,17 +131,24 @@ def audit_downloads(report: AuditReport, requested: list[str],
 
 
 def audit_survivorship(report: AuditReport, px: pd.DataFrame,
-                       sampled: bool = False) -> None:
+                       sampled: bool = False,
+                       evaluated: pd.DatetimeIndex | None = None) -> None:
     """What share of each month's real members do we actually hold prices for?
 
     `sampled=True` means only part of the universe was requested, so low coverage is
     an artefact of the sample and cannot block. The number is still reported, because
     a sample's coverage shape still shows whether absences cluster in the past.
     """
-    dates = month_ends(px)
-    cov = coverage(dates, set(px.columns))
+    all_months = month_ends(px)
+    cov_all = coverage(all_months, set(px.columns))
+    # Block on the months a strategy actually trades. The first year or so of the
+    # price history is signal warmup that `build_panel` discards, so its coverage
+    # cannot invalidate a result that never used it. Both are reported.
+    cov = cov_all if evaluated is None else cov_all.reindex(evaluated).dropna()
+    report.stats["coverage_min_all_months"] = float(cov_all.min())
+    report.stats["evaluated_months"] = len(cov)
     report.tables["coverage_by_year"] = (
-        cov.groupby(cov.index.year).agg(["min", "mean"]).round(3))
+        cov_all.groupby(cov_all.index.year).agg(["min", "mean"]).round(3))
     report.stats["coverage_min"] = float(cov.min())
     report.stats["coverage_mean"] = float(cov.mean())
     report.stats["coverage_latest"] = float(cov.iloc[-1])
@@ -318,7 +325,8 @@ def audit_missing_returns(report: AuditReport, px: pd.DataFrame) -> None:
 
 
 def run_audit(requested: list[str], ohlcv: pd.DataFrame, px: pd.DataFrame,
-              synthetic: bool = False, sampled: bool = False) -> AuditReport:
+              synthetic: bool = False, sampled: bool = False,
+              evaluated: pd.DatetimeIndex | None = None) -> AuditReport:
     """`synthetic=True` skips the checks that compare tickers against real index
     membership, which is meaningless for generated data, and says so rather than
     reporting a coverage failure that is an artefact of the test fixture."""
@@ -329,7 +337,7 @@ def run_audit(requested: list[str], ohlcv: pd.DataFrame, px: pd.DataFrame,
                     "survivorship and coverage checks are skipped as meaningless here")
     else:
         audit_downloads(report, requested, ohlcv)
-        audit_survivorship(report, px, sampled=sampled)
+        audit_survivorship(report, px, sampled=sampled, evaluated=evaluated)
     audit_adjustment(report, ohlcv)
     if not synthetic:
         audit_stale_tickers(report, px)

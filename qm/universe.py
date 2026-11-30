@@ -10,16 +10,52 @@ from importlib import resources
 
 import pandas as pd
 
+from .corporate_actions import RENAMES
+
 
 def _norm(t: str) -> str:
     return t.strip().upper().replace(".", "-")
 
 
-def membership_spells() -> pd.DataFrame:
+def membership_spells(canonical: bool = True) -> pd.DataFrame:
+    """Membership spells, by default under each company's current symbol.
+
+    A renamed company appears in the raw file twice -- United Technologies as UTX
+    until 2020 and as RTX after -- which would make the strategy sell a position it
+    actually kept: a UTX holder received RTX shares, so the position transferred
+    rather than vanished. Canonicalising collapses the pair into one continuous name
+    so no artificial exit is ever created. `canonical=False` returns the raw file,
+    which is what the rename table is verified against.
+    """
     with resources.files("qm.vendor").joinpath("sp500_ticker_start_end.csv").open() as f:
         df = pd.read_csv(f, parse_dates=["start_date", "end_date"])
     df["ticker"] = df["ticker"].map(_norm)
-    return df
+    if not canonical:
+        return df
+    df["ticker"] = df["ticker"].replace(RENAMES)
+    return _merge_spells(df)
+
+
+def _merge_spells(df: pd.DataFrame) -> pd.DataFrame:
+    """Join spells of one ticker that touch or overlap, so a rename reads as one spell."""
+    out = []
+    for ticker, g in df.sort_values(["ticker", "start_date"]).groupby("ticker"):
+        start = None
+        end = None
+        for row in g.itertuples(index=False):
+            r_end = row.end_date if pd.notna(row.end_date) else pd.Timestamp.max
+            if start is None:
+                start, end = row.start_date, r_end
+            elif row.start_date <= end + pd.Timedelta(days=10):
+                end = max(end, r_end)
+            else:
+                out.append({"ticker": ticker, "start_date": start, "end_date": end})
+                start, end = row.start_date, r_end
+        if start is not None:
+            out.append({"ticker": ticker, "start_date": start, "end_date": end})
+    res = pd.DataFrame(out)
+    res["end_date"] = res["end_date"].replace(pd.Timestamp.max, pd.NaT)
+    return res
 
 
 def ever_members(since: str | pd.Timestamp) -> list[str]:

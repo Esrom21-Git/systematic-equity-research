@@ -130,4 +130,19 @@ numbers.
 Any change to this specification after it is committed is appended here with its
 reason and date. An empty log is the claim that nothing changed.
 
-- (none yet)
+- **2026-11-30 — data corrected, specification unchanged.** 18 verified symbol
+  renames were added (`qm/corporate_actions.py`), so those companies are now present
+  during their actual membership months instead of absent. Renamed pairs are also
+  collapsed into one continuous name, because treating UTX and RTX as two names made
+  the backtest book an exit for a position a holder actually kept.
+
+  The windows, strategies, eligibility rules, cost assumptions, reporting and verdict
+  wording are all **unchanged**. Only the input data improved, so the re-run is
+  directly comparable to the archived pre-correction results in `research/archive/`.
+
+  Effects: missing members 115 -> 97 of a 703-name canonical universe; audit verdict
+  BLOCKED -> PRELIMINARY; primary-window coverage min 90.3% -> 92.1% (mean 94.1% ->
+  95.0%); secondary min 83.4% -> 86.0% (mean 90.6% -> 92.3%). The coverage figures in
+  the window table above are the pre-correction values and are left as written.
+
+  Conclusion unchanged: both strategies inconclusive. The holdout remains sealed.

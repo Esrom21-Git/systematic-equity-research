@@ -1,0 +1,16 @@
+{
+  "kind": "audit",
+  "config": {
+    "years": 10,
+    "demo": false,
+    "limit": null
+  },
+  "data": {
+    "tickers": 606,
+    "first_date": "2015-11-30",
+    "last_date": "2026-11-27",
+    "checksum": 122195.7071
+  },
+  "git": "fe83c9b-dirty",
+  "created_utc": "20261130T062052Z"
+}

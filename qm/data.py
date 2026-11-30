@@ -63,15 +63,18 @@ def load_ohlcv(tickers: list[str], years: int = 10, refresh: bool = False) -> pd
         if set(tickers) <= set(cached["ticker"].unique()):
             return cached[cached["ticker"].isin(tickers)]
     start = (pd.Timestamp.today() - pd.DateOffset(years=years + 1)).strftime("%Y-%m-%d")
+    # Tickers already arrive as current symbols: see universe.membership_spells.
+    asked = tickers
     try:
-        long = _from_openbb(tickers, start)
+        long = _from_openbb(asked, start)
         source = "openbb"
         log.info("loaded prices from OpenBB")
     except Exception as exc:  # noqa: BLE001
         log.info("OpenBB unavailable (%s); using yfinance", exc)
-        long = _from_yfinance(tickers, start)
+        long = _from_yfinance(asked, start)
         source = "yfinance"
     long["date"] = pd.to_datetime(long["date"]).dt.tz_localize(None)
+    long = long.dropna(subset=["close"])
 
     before = len(long)
     long = long.dropna(subset=["close"]).sort_values(["date", "ticker"])
