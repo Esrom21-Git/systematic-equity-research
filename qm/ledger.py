@@ -45,6 +45,8 @@ SCHEMA_VERSION = 1
 KINDS = (
     "open",          # ledger created: starting cash, strategy version, rules hash
     "signal",        # timestamped selection and target weights, before any order
+    "attestation",   # selection hash plus an independent clock, before orders
+    "qualification", # a note on what earlier entries do and do not establish
     "order",         # intent submitted to the broker
     "fill",          # broker-reported execution
     "cash",          # deposits, withdrawals, fees not attached to a fill

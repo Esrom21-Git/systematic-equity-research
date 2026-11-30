@@ -211,18 +211,26 @@ def test_shell_environment_beats_the_env_file(tmp_path, monkeypatch):
 
 @pytest.fixture
 def cycle_inputs(px):
+    """Panel, prices, the month-end session, and a `now` just after it closed.
+
+    `now` has to be past the session close or the timing gate blocks the cycle,
+    which is the whole point of the gate: a selection made before the final
+    session closes is a partial-month signal wearing a month-end label.
+    """
+    from qm import market_calendar as mcal
     from qm.features import build_panel
     panel = build_panel(px)
     panel = panel.join(naive_blend(panel))
     asof = panel.index.get_level_values("date").max()
-    return panel, px, asof
+    after_close = mcal.session_close(asof) + pd.Timedelta(hours=1)
+    return panel, px, asof, after_close
 
 
 def test_full_cycle_runs_and_reconciles(cycle_inputs, tmp_path):
-    panel, px, asof = cycle_inputs
+    panel, px, asof, after_close = cycle_inputs
     broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=1_000_000.0)
     r = cy.run_cycle("equal_weight", panel, px, asof, broker,
-                     root=tmp_path, now=px.index.max())
+                     root=tmp_path, now=after_close)
     assert r.signals > 0 and r.orders > 0 and r.fills == r.orders
     assert r.reconciliation["mismatched"] == 0
     assert Ledger("equal_weight-v1", root=tmp_path).verify() == []
@@ -234,10 +242,10 @@ def test_signal_is_recorded_before_any_order(cycle_inputs, tmp_path):
     Without this, a crash mid-cycle would let the record be rewritten to match
     whatever happened to fill, and the forward evidence would be worthless.
     """
-    panel, px, asof = cycle_inputs
+    panel, px, asof, after_close = cycle_inputs
     broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=1_000_000.0)
     cy.run_cycle("equal_weight", panel, px, asof, broker,
-                 root=tmp_path, now=px.index.max())
+                 root=tmp_path, now=after_close)
     records = Ledger("equal_weight-v1", root=tmp_path).read()
     signal_seq = next(r["seq"] for r in records if r["kind"] == "signal")
     order_seqs = [r["seq"] for r in records if r["kind"] == "order"]
@@ -247,10 +255,10 @@ def test_signal_is_recorded_before_any_order(cycle_inputs, tmp_path):
 
 
 def test_signal_records_the_data_it_was_computed_from(cycle_inputs, tmp_path):
-    panel, px, asof = cycle_inputs
+    panel, px, asof, after_close = cycle_inputs
     broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=1_000_000.0)
     cy.run_cycle("equal_weight", panel, px, asof, broker,
-                 root=tmp_path, now=px.index.max())
+                 root=tmp_path, now=after_close)
     signal = Ledger("equal_weight-v1", root=tmp_path).read("signal")[0]
     assert signal["data"]["last_date"] <= str(asof.date()), (
         "the fingerprint must not include prices after the selection date")
@@ -259,23 +267,23 @@ def test_signal_records_the_data_it_was_computed_from(cycle_inputs, tmp_path):
 
 def test_rerunning_a_cycle_does_not_double_the_book(cycle_inputs, tmp_path):
     """Re-running the same cycle must be a no-op, not a second round of buying."""
-    panel, px, asof = cycle_inputs
+    panel, px, asof, after_close = cycle_inputs
     prices = px.loc[asof].dropna()
     first = bk.SimBroker(prices=prices, cash=1_000_000.0)
     cy.run_cycle("equal_weight", panel, px, asof, first, root=tmp_path,
-                 now=px.index.max())
+                 now=after_close)
     led = Ledger("equal_weight-v1", root=tmp_path)
     before = led.positions()
 
     second = bk.SimBroker(prices=prices, cash=1_000_000.0)
     r2 = cy.run_cycle("equal_weight", panel, px, asof, second, root=tmp_path,
-                      now=px.index.max())
+                      now=after_close)
     assert r2.orders == 0, "every order id was already in the ledger"
     pd.testing.assert_series_equal(led.positions(), before)
 
 
 def test_unknown_strategy_is_refused(cycle_inputs, tmp_path):
-    panel, px, asof = cycle_inputs
+    panel, px, asof, _ = cycle_inputs
     broker = bk.SimBroker(prices=px.loc[asof].dropna())
     with pytest.raises(ValueError, match="unknown strategy"):
         cy.run_cycle("made_up", panel, px, asof, broker, root=tmp_path)
@@ -284,11 +292,161 @@ def test_unknown_strategy_is_refused(cycle_inputs, tmp_path):
 def test_cash_never_goes_negative_after_a_cycle(cycle_inputs, tmp_path):
     """Targeting 100% of equity overdrew every book by about $50 once slippage
     was charged. The buffer in PAPER_RULES exists to stop that."""
-    panel, px, asof = cycle_inputs
+    panel, px, asof, after_close = cycle_inputs
     broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=100_000.0,
                           slippage_bps=cy.PAPER_RULES["slippage_bps"])
     cy.run_cycle("equal_weight", panel, px, asof, broker,
-                 root=tmp_path, now=px.index.max())
+                 root=tmp_path, now=after_close)
     led = Ledger("equal_weight-v1", root=tmp_path)
     assert led.cash() > 0, f"cash went to {led.cash():.2f}"
     assert broker.account()["cash"] > 0
+
+
+# -- timing gate ---------------------------------------------------------------
+#
+# Cycle 1 used 2026-11-27 prices and called them a November month-end signal.
+# November 2026 ends on the 30th; the 27th was the half-day after Thanksgiving.
+# These tests pin the rule that found that error.
+
+
+def test_november_2026_month_end_is_the_30th_not_the_27th():
+    from qm import market_calendar as mcal
+    assert mcal.month_end_session(pd.Timestamp("2026-11-15")) == pd.Timestamp("2026-11-30")
+    assert mcal.is_early_close(pd.Timestamp("2026-11-27")), "the half-day after Thanksgiving"
+    assert not mcal.is_early_close(pd.Timestamp("2026-11-30"))
+
+
+def test_gate_blocks_before_the_final_session_closes():
+    from qm import market_calendar as mcal
+    px = pd.DataFrame({"AAA": 1.0}, index=pd.DatetimeIndex(["2026-11-27"]))
+    close = mcal.session_close(pd.Timestamp("2026-11-30"))
+    session, why = mcal.timing_gate(px, now=close - pd.Timedelta(hours=1))
+    assert session is None and "not complete" in why
+
+
+def test_gate_blocks_when_the_final_bar_is_missing():
+    """The exact shape of the cycle 1 error: month closed, bar absent."""
+    from qm import market_calendar as mcal
+    px = pd.DataFrame({"AAA": 1.0}, index=pd.DatetimeIndex(["2026-11-27"]))
+    close = mcal.session_close(pd.Timestamp("2026-11-30"))
+    session, why = mcal.timing_gate(px, now=close + pd.Timedelta(hours=1))
+    assert session is None and "bar is missing" in why
+
+
+def test_gate_passes_once_closed_and_present():
+    from qm import market_calendar as mcal
+    px = pd.DataFrame({"AAA": 1.0},
+                      index=pd.DatetimeIndex(["2026-11-27", "2026-11-30"]))
+    close = mcal.session_close(pd.Timestamp("2026-11-30"))
+    session, why = mcal.timing_gate(px, now=close + pd.Timedelta(hours=1))
+    assert why is None and session == pd.Timestamp("2026-11-30")
+
+
+def test_cycle_submits_nothing_when_the_month_is_incomplete(cycle_inputs, tmp_path):
+    panel, px, asof, after_close = cycle_inputs
+    broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=1_000_000.0)
+    before_close = after_close - pd.Timedelta(hours=3)
+    r = cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path,
+                     now=before_close)
+    assert r.orders == 0 and r.fills == 0
+    assert any("not complete" in i for i in r.incidents)
+    led = Ledger("equal_weight-v1", root=tmp_path)
+    assert led.read("order") == [] and led.read("fill") == []
+    assert led.read("incident"), "the block must be recorded, not merely returned"
+
+
+# -- per-asset tradability (item 3) --------------------------------------------
+
+
+def test_untradable_names_are_excluded_loudly_and_weights_renormalised(cycle_inputs, tmp_path):
+    panel, px, asof, after_close = cycle_inputs
+    prices = px.loc[asof].dropna()
+    blocked = sorted(prices.index)[:3]
+    broker = bk.SimBroker(prices=prices, cash=1_000_000.0, not_tradable=tuple(blocked))
+    r = cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path,
+                     now=after_close)
+    assert any("not tradable" in i for i in r.incidents)
+    assert not set(blocked) & set(r.snapshot["positions"]), "excluded names must not be held"
+    # Weights are renormalised over what remains, so cash is still deployed.
+    assert r.snapshot["cash"] < 1_000_000.0 * 0.02
+
+
+def test_whole_share_only_names_are_rounded_and_the_shortfall_reported():
+    targets = pd.Series({"FRAC": 0.5, "WHOLE": 0.5})
+    prices = pd.Series({"FRAC": 100.0, "WHOLE": 300.0})
+    orders, notes = cy.plan_orders(targets, prices, 1000.0, pd.Series(dtype=float),
+                                   "v1", "2026-01", set(), whole_only={"WHOLE"})
+    qty = {o.ticker: o.qty for o in orders}
+    assert qty["FRAC"] == pytest.approx(5.0)
+    assert qty["WHOLE"] == 1.0, "500/300 floors to 1 whole share"
+    assert any("whole-share only" in n for n in notes)
+
+
+# -- interrupted submission recovery (item 4) ----------------------------------
+
+
+def test_fill_lost_to_a_dropped_connection_is_recovered_on_restart(cycle_inputs, tmp_path):
+    """The venue filled it; we never heard. Restarting must not buy it twice."""
+    panel, px, asof, after_close = cycle_inputs
+    prices = px.loc[asof].dropna()
+    victim = sorted(prices.index)[0]
+
+    # First attempt: the venue accepts and fills everything, but the fill for
+    # `victim` never reaches us.
+    flaky = bk.SimBroker(prices=prices, cash=1_000_000.0,
+                         drop_after_accept=(victim,))
+    cy.run_cycle("equal_weight", panel, px, asof, flaky, root=tmp_path, now=after_close)
+    led = Ledger("equal_weight-v1", root=tmp_path)
+    assert victim not in led.positions().index, "the fill was lost, as intended"
+    assert victim in flaky.positions().index, "but the venue holds it"
+
+    # Restart against the same venue state. Recovery must find it by client_order_id.
+    r2 = cy.run_cycle("equal_weight", panel, px, asof, flaky, root=tmp_path,
+                      now=after_close)
+    assert any("recovered" in i for i in r2.incidents)
+    assert victim in led.positions().index
+    assert led.positions()[victim] == pytest.approx(flaky.positions()[victim])
+    assert r2.reconciliation["mismatched"] == 0, "recovery must close the gap"
+    assert led.verify() == []
+
+
+def test_recovery_does_not_duplicate_an_already_recorded_fill(cycle_inputs, tmp_path):
+    panel, px, asof, after_close = cycle_inputs
+    prices = px.loc[asof].dropna()
+    broker = bk.SimBroker(prices=prices, cash=1_000_000.0)
+    cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path, now=after_close)
+    led = Ledger("equal_weight-v1", root=tmp_path)
+    before = led.positions()
+    cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path, now=after_close)
+    pd.testing.assert_series_equal(led.positions(), before)
+
+
+# -- independent attestation ---------------------------------------------------
+
+
+def test_selection_is_attested_against_an_independent_clock(cycle_inputs, tmp_path):
+    """Our sequence numbers only order writes in our own file.
+
+    The attestation records the selection's content hash together with the venue's
+    server time, read before any order is submitted, so a third party can check that
+    the selection existed before the venue saw an order.
+    """
+    panel, px, asof, after_close = cycle_inputs
+    broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=1_000_000.0,
+                          now=after_close)
+    cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path, now=after_close)
+    led = Ledger("equal_weight-v1", root=tmp_path)
+    signal = led.read("signal")[0]
+    att = led.read("attestation")[0]
+    assert att["digest"] == signal["digest"], "the hash must cover the recorded selection"
+    assert att["broker_time_before_orders"] == str(after_close)
+    assert att["seq"] < min(r["seq"] for r in led.read("order"))
+    # The digest must not leak the holdings it commits to.
+    assert not any(t in att["digest"] for t in list(signal["weights"])[:3])
+
+
+def test_digest_changes_if_the_selection_changes():
+    a = cy.signal_digest({"weights": {"AAA": 0.5, "BBB": 0.5}})
+    b = cy.signal_digest({"weights": {"AAA": 0.6, "BBB": 0.4}})
+    assert a != b
+    assert a == cy.signal_digest({"weights": {"BBB": 0.5, "AAA": 0.5}}), "order-independent"

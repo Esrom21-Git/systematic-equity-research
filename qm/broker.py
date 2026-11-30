@@ -88,6 +88,20 @@ class Order:
 
 
 @dataclass(frozen=True)
+class AssetStatus:
+    """What the venue will actually accept for a symbol.
+
+    Fractional support is per-asset, not account-wide. Submitting a fractional
+    quantity for a whole-share-only name is rejected, and silently dropping those
+    names would distort the book exactly as whole-share rounding did.
+    """
+
+    ticker: str
+    tradable: bool
+    fractionable: bool
+
+
+@dataclass(frozen=True)
 class Fill:
     ticker: str
     side: str
@@ -102,6 +116,9 @@ class Broker(Protocol):
     def account(self) -> dict[str, float]: ...
     def positions(self) -> pd.Series: ...
     def submit(self, orders: list[Order]) -> list[Fill]: ...
+    def clock(self) -> pd.Timestamp: ...
+    def asset_status(self, tickers: list[str]) -> dict[str, AssetStatus]: ...
+    def lookup_orders(self, client_order_ids: list[str]) -> dict[str, dict]: ...
 
 
 @dataclass
@@ -117,8 +134,17 @@ class SimBroker:
     cash: float = 100_000.0
     slippage_bps: float = 0.0
     commission_per_order: float = 0.0
+    # Symbols the venue will not trade, or will only trade in whole shares. Lets
+    # tests reproduce Alpaca per-asset behaviour without a network call.
+    not_tradable: tuple[str, ...] = ()
+    whole_share_only: tuple[str, ...] = ()
+    # Simulates the venue accepting an order and the connection then dropping: the
+    # order exists at the broker but no fill is returned to the caller.
+    drop_after_accept: tuple[str, ...] = ()
+    now: pd.Timestamp | None = None
     _qty: dict[str, float] = field(default_factory=dict)
     _seen: set[str] = field(default_factory=set)
+    _accepted: dict[str, dict] = field(default_factory=dict)
 
     def describe(self) -> str:
         return (f"SimBroker (no network), {len(self.prices)} marks, "
@@ -133,6 +159,19 @@ class SimBroker:
         held = {k: v for k, v in self._qty.items() if abs(v) > 1e-9}
         return pd.Series(held, dtype=float).sort_index()
 
+    def clock(self) -> pd.Timestamp:
+        if self.now is not None:
+            return pd.Timestamp(self.now)
+        return pd.Timestamp.now(tz="UTC")
+
+    def asset_status(self, tickers: list[str]) -> dict[str, AssetStatus]:
+        return {t: AssetStatus(t, t not in self.not_tradable,
+                               t not in self.whole_share_only) for t in tickers}
+
+    def lookup_orders(self, client_order_ids: list[str]) -> dict[str, dict]:
+        """What the venue holds for these ids. The basis of crash recovery."""
+        return {i: self._accepted[i] for i in client_order_ids if i in self._accepted}
+
     def submit(self, orders: list[Order]) -> list[Fill]:
         fills = []
         for o in orders:
@@ -144,12 +183,22 @@ class SimBroker:
             if mark is None or pd.isna(mark):
                 log.error("no mark for %s; order not filled", o.ticker)
                 continue
+            if o.ticker in self.not_tradable:
+                log.error("%s is not tradable at this venue; rejected", o.ticker)
+                continue
             slip = 1 + (self.slippage_bps / 1e4) * (1 if o.side == "buy" else -1)
             price = float(mark) * slip
             sign = 1.0 if o.side == "buy" else -1.0
             self._qty[o.ticker] = self._qty.get(o.ticker, 0.0) + sign * o.qty
             self.cash -= sign * o.qty * price + self.commission_per_order
             self._seen.add(o.client_order_id)
+            self._accepted[o.client_order_id] = {
+                "ticker": o.ticker, "side": o.side, "filled_qty": o.qty,
+                "filled_avg_price": price, "status": "filled"}
+            if o.ticker in self.drop_after_accept:
+                log.warning("connection dropped after %s %s was accepted",
+                            o.side, o.ticker)
+                continue
             fills.append(Fill(o.ticker, o.side, o.qty, price, o.client_order_id,
                               self.commission_per_order))
         return fills
@@ -188,6 +237,43 @@ class AlpacaPaper:
     def positions(self) -> pd.Series:
         rows = {p.symbol: float(p.qty) for p in self._client.get_all_positions()}
         return pd.Series(rows, dtype=float).sort_index()
+
+    def clock(self) -> pd.Timestamp:
+        """The venue server time: an independent clock, used for attestation."""
+        return pd.Timestamp(self._client.get_clock().timestamp)
+
+    def asset_status(self, tickers: list[str]) -> dict[str, AssetStatus]:
+        """Per-asset tradable and fractionable flags, straight from the venue."""
+        out: dict[str, AssetStatus] = {}
+        for t in tickers:
+            try:
+                a = self._client.get_asset(t)
+                out[t] = AssetStatus(t, bool(a.tradable), bool(a.fractionable))
+            except Exception as exc:  # noqa: BLE001 - an unknown symbol is not fatal
+                log.warning("could not read asset status for %s: %s", t, exc)
+                out[t] = AssetStatus(t, False, False)
+        return out
+
+    def lookup_orders(self, client_order_ids: list[str]) -> dict[str, dict]:
+        """Find orders the venue already holds, by our stable client_order_id.
+
+        This is how an interrupted submission is recovered: if an order was sent and
+        its fill never recorded, the venue still holds it under the same id.
+        """
+        out: dict[str, dict] = {}
+        for cid in client_order_ids:
+            try:
+                o = self._client.get_order_by_client_id(cid)
+            except Exception:  # noqa: BLE001 - absent is the normal case
+                continue
+            out[cid] = {
+                "ticker": o.symbol,
+                "side": str(getattr(o.side, "value", o.side)),
+                "filled_qty": float(getattr(o, "filled_qty", 0) or 0),
+                "filled_avg_price": float(getattr(o, "filled_avg_price", 0) or 0),
+                "status": str(getattr(o.status, "value", o.status)),
+            }
+        return out
 
     def submit(self, orders: list[Order]) -> list[Fill]:
         """Submit market orders. Returns only what the broker confirmed as filled.

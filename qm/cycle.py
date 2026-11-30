@@ -22,6 +22,7 @@ Changing any of them requires a new version string and therefore a new ledger.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -31,6 +32,7 @@ import numpy as np
 import pandas as pd
 
 from . import broker as bk
+from . import market_calendar as mcal
 from .features import build_panel, month_ends
 from .ledger import Ledger, client_order_id
 from .model import naive_blend
@@ -80,10 +82,24 @@ class CycleResult:
     reconciliation: dict[str, Any]
 
 
+def signal_digest(payload: dict[str, Any]) -> str:
+    """Content hash of a selection, so it can be attested without revealing it."""
+    import hashlib
+    blob = json.dumps(payload, sort_keys=True, default=str).encode()
+    return hashlib.sha256(blob).hexdigest()
+
+
 def check_staleness(px: pd.DataFrame, now: pd.Timestamp | None = None) -> str | None:
-    """Return a problem description if the price data is too old to trade on."""
-    now = now or pd.Timestamp.now(tz=None).normalize()
-    last = px.index.max()
+    """Return a problem description if the price data is too old to trade on.
+
+    Price bars are dated tz-naive while clocks (ours and the venue's) are UTC, so
+    the comparison is done on calendar dates to keep the two comparable.
+    """
+    now = pd.Timestamp(now) if now is not None else pd.Timestamp.now(tz="UTC")
+    if now.tzinfo is not None:
+        now = now.tz_convert("UTC").tz_localize(None)
+    now = now.normalize()
+    last = pd.Timestamp(px.index.max()).normalize()
     gap = len(pd.bdate_range(last, now)) - 1
     if gap > MAX_STALE_BUSINESS_DAYS:
         return (f"prices end {last.date()}, {gap} business days before {now.date()}; "
@@ -112,11 +128,19 @@ def target_weights(panel: pd.DataFrame, asof: pd.Timestamp, strategy: str,
 
 def plan_orders(targets: pd.Series, prices: pd.Series, equity: float,
                 held: pd.Series, version: str, cycle: str,
-                already: set[str]) -> tuple[list[bk.Order], list[str]]:
-    """Whole-share orders to move `held` towards `targets`. Skips duplicates."""
+                already: set[str],
+                whole_only: set[str] | None = None) -> tuple[list[bk.Order], list[str]]:
+    """Orders to move `held` towards `targets`. Skips duplicates.
+
+    Fractional by default. A ticker in `whole_only` is floored to whole shares,
+    because the venue will reject a fraction of it, and the resulting shortfall is
+    reported rather than absorbed.
+    """
+    whole_only = whole_only or set()
     notes: list[str] = []
     want: dict[str, float] = {}
-    unfunded = []
+    unfunded: list[str] = []
+    rounded: list[tuple[str, float]] = []
     for ticker, weight in targets.items():
         price = prices.get(ticker)
         if price is None or pd.isna(price) or price <= 0:
@@ -127,11 +151,22 @@ def plan_orders(targets: pd.Series, prices: pd.Series, equity: float,
         # weighted names each position is about $200, so every name priced above
         # that would round to zero and the book would silently become a
         # cheap-stock fund. Alpaca supports fractional quantities.
-        shares = round(equity * weight / float(price), PAPER_RULES["share_precision"])
+        exact = equity * weight / float(price)
+        if ticker in whole_only:
+            shares = float(np.floor(exact))
+            if shares >= 1:
+                rounded.append((ticker, (exact - shares) * float(price)))
+        else:
+            shares = round(exact, PAPER_RULES["share_precision"])
         if shares <= 0:
             unfunded.append(ticker)
             continue
         want[ticker] = shares
+    if rounded:
+        short = sum(d for _, d in rounded)
+        notes.append(
+            f"{len(rounded)} names are whole-share only at the venue; rounding them "
+            f"down leaves {short:,.2f} of intended exposure unheld")
     if unfunded:
         lost = float(targets.reindex(unfunded).sum())
         notes.append(
@@ -171,9 +206,51 @@ def reconcile(ours: pd.Series, theirs: pd.Series, tolerance: float = 1e-6) -> di
     }
 
 
+def recover_interrupted(led: Ledger, broker: bk.Broker, version: str, cycle: str,
+                        targets: pd.Series) -> list[str]:
+    """Write fills the venue holds that our ledger is missing.
+
+    Covers the interrupted-submission case: the venue accepted and filled an order,
+    then the connection dropped before we recorded it. Because every order id is
+    derived from (version, cycle, ticker, side), the ids can be regenerated without
+    any local state and looked up at the venue.
+    """
+    candidates = []
+    for ticker in targets.index:
+        for side in ("buy", "sell"):
+            candidates.append(client_order_id(version, cycle, ticker, side))
+    known = {r.get("client_order_id") for r in led.read("fill")}
+    try:
+        found = broker.lookup_orders([c for c in candidates if c not in known])
+    except Exception as exc:  # noqa: BLE001
+        log.error("could not look up orders at the venue: %s", exc)
+        return []
+
+    written = []
+    for cid, info in found.items():
+        qty = float(info.get("filled_qty") or 0)
+        price = float(info.get("filled_avg_price") or 0)
+        if qty <= 0 or price <= 0:
+            continue
+        if cid not in led.submitted_order_ids():
+            led.append("order", {"ticker": info["ticker"], "side": info["side"],
+                                 "qty": qty, "client_order_id": cid,
+                                 "reference_price": price,
+                                 "note": "reconstructed from the venue after an "
+                                         "interrupted submission"}, cycle=cycle)
+        led.append("fill", {"ticker": info["ticker"], "side": info["side"], "qty": qty,
+                            "price": price, "commission": 0.0,
+                            "client_order_id": cid,
+                            "note": "recovered from the venue, not observed locally"},
+                   cycle=cycle)
+        written.append(cid)
+    return written
+
+
 def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
               asof: pd.Timestamp, broker: bk.Broker,
-              root: Any = None, now: pd.Timestamp | None = None) -> CycleResult:
+              root: Any = None, now: pd.Timestamp | None = None,
+              require_closed_month: bool = True) -> CycleResult:
     """Run one cycle for one strategy. Writes the decision before acting on it."""
     if strategy not in STRATEGIES:
         raise ValueError(f"unknown strategy {strategy!r}; expected {sorted(STRATEGIES)}")
@@ -189,6 +266,22 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
         log.error("cycle %s aborted for %s: %s", cycle, strategy, stale)
         return CycleResult(strategy, cycle, 0, 0, 0, [stale], {}, {})
 
+    # The month must be over. A selection made before the final session closes is a
+    # partial-month signal wearing a month-end label, which is what cycle 1 did.
+    if require_closed_month:
+        session, why = mcal.timing_gate(px, now=now, month=asof)
+        if session is None:
+            led.append("incident", {"severity": "abort", "problem": why,
+                                    "rule": "month-end session must have closed"},
+                       cycle=cycle)
+            log.error("cycle %s blocked for %s: %s", cycle, strategy, why)
+            return CycleResult(strategy, cycle, 0, 0, 0, [why], {}, {})
+        if session != asof.normalize():
+            why = (f"selection date {asof.date()} is not the month's final session "
+                   f"{session.date()}")
+            led.append("incident", {"severity": "abort", "problem": why}, cycle=cycle)
+            return CycleResult(strategy, cycle, 0, 0, 0, [why], {}, {})
+
     prices = px.loc[asof].dropna()
     targets = target_weights(panel, asof, strategy, PAPER_RULES["top_frac"])
     if len(targets) < PAPER_RULES["min_names"]:
@@ -198,21 +291,82 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
         return CycleResult(strategy, cycle, len(targets), 0, 0, [problem], {}, {})
 
     # The decision, written and flushed before any order exists.
-    led.append("signal", {
+    selection = {
         "asof": str(asof.date()),
-        "decided_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "strategy": strategy,
         "n_names": int(len(targets)),
         "weights": {k: round(float(v), 8) for k, v in targets.items()},
         "data": fingerprint(px.loc[:asof]),
+    }
+    digest = signal_digest(selection)
+    led.append("signal", selection | {
+        "decided_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "digest": digest,
     }, cycle=cycle)
+
+    # Our own sequence numbers only prove the order of writes in our own file. An
+    # independent clock is better evidence that the selection existed before any
+    # order did, so the broker's server time is read and recorded against the
+    # selection's content hash BEFORE submission. The broker also timestamps the
+    # orders it receives, so the two can be compared later by a third party.
+    attested = None
+    try:
+        attested = broker.clock()
+    except Exception as exc:  # noqa: BLE001 - attestation is evidence, not control flow
+        led.append("incident", {"severity": "warn",
+                                "problem": f"could not read the broker clock: {exc}"},
+                   cycle=cycle)
+    led.append("attestation", {
+        "digest": digest,
+        "source": type(broker).__name__,
+        "broker_time_before_orders": None if attested is None else str(attested),
+        "local_time_before_orders": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "note": "digest covers the selection only, so it can be published without "
+                "revealing the holdings",
+    }, cycle=cycle)
+
+    # Recover anything the venue accepted that we never recorded. The failure this
+    # guards: we submit, the venue fills, the connection drops before the fill is
+    # written. Restarting without this would re-plan from a stale position and buy
+    # the same thing twice. Stable client_order_id values make the lookup possible.
+    recovered = recover_interrupted(led, broker, version, cycle, targets)
+    if recovered:
+        msg = f"recovered {len(recovered)} fills the venue held but we had not recorded"
+        incidents.append(msg)
+        led.append("incident", {"severity": "alert", "problem": msg,
+                                "client_order_ids": recovered}, cycle=cycle)
 
     held = led.positions()
     acct = broker.account()
     equity = float(acct.get("equity") or led.cash())
+    # Fractional support is per-asset at Alpaca, so ask before assuming. A name the
+    # venue will not trade is excluded loudly, and a whole-share-only name is rounded
+    # with the shortfall reported -- never silently dropped, which is the mistake
+    # whole-share execution already made once.
+    status: dict[str, Any] = {}
+    try:
+        status = broker.asset_status(sorted(targets.index))
+    except Exception as exc:  # noqa: BLE001
+        led.append("incident", {"severity": "warn",
+                                "problem": f"could not read asset status: {exc}"},
+                   cycle=cycle)
+    blocked = sorted(t for t, a in status.items() if not a.tradable)
+    whole_only = sorted(t for t, a in status.items() if a.tradable and not a.fractionable)
+    if blocked:
+        lost = float(targets.reindex(blocked).sum())
+        msg = (f"{len(blocked)} target names are not tradable at the venue "
+               f"({lost:.1%} of intended weight): {', '.join(blocked[:8])}")
+        incidents.append(msg)
+        led.append("incident", {"severity": "alert", "problem": msg,
+                                "tickers": blocked}, cycle=cycle)
+        targets = targets.drop(index=blocked)
+        if not len(targets):
+            return CycleResult(strategy, cycle, 0, 0, 0, incidents, {}, {})
+        targets = targets / targets.sum()
+
     investable = equity * (1.0 - PAPER_RULES["cash_buffer"])
     orders, notes = plan_orders(targets, prices, investable, held, version, cycle,
-                                led.submitted_order_ids())
+                                led.submitted_order_ids(), whole_only=set(whole_only))
     incidents += notes
 
     for o in orders:

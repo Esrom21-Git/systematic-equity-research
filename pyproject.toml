@@ -20,7 +20,7 @@ dependencies = [
 data = ["yfinance>=0.2.40", "lxml>=5"]
 openbb = ["openbb>=4"]
 kronos = ["torch>=2.0", "einops>=0.8", "huggingface_hub>=0.33", "safetensors>=0.6", "tqdm"]
-paper = ["alpaca-py>=0.33"]
+paper = ["alpaca-py>=0.33", "exchange_calendars>=4.5"]
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
