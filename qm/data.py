@@ -50,7 +50,12 @@ def _from_yfinance(tickers: list[str], start: str) -> pd.DataFrame:
 
 
 def load_ohlcv(tickers: list[str], years: int = 10, refresh: bool = False) -> pd.DataFrame:
-    """Long DataFrame: date, ticker, open, high, low, close, volume."""
+    """Long DataFrame: date, ticker, open, high, low, close, volume.
+
+    A ticker the source returns nothing for is not silently dropped: it is logged as a
+    warning and recorded in `result.attrs["load_report"]`, because a download failure
+    and a genuine delisting look identical downstream and must not be confused.
+    """
     CACHE.mkdir(exist_ok=True)
     path = CACHE / "ohlcv.parquet"
     if path.exists() and not refresh:
@@ -60,13 +65,37 @@ def load_ohlcv(tickers: list[str], years: int = 10, refresh: bool = False) -> pd
     start = (pd.Timestamp.today() - pd.DateOffset(years=years + 1)).strftime("%Y-%m-%d")
     try:
         long = _from_openbb(tickers, start)
+        source = "openbb"
         log.info("loaded prices from OpenBB")
     except Exception as exc:  # noqa: BLE001
         log.info("OpenBB unavailable (%s); using yfinance", exc)
         long = _from_yfinance(tickers, start)
+        source = "yfinance"
     long["date"] = pd.to_datetime(long["date"]).dt.tz_localize(None)
+
+    before = len(long)
     long = long.dropna(subset=["close"]).sort_values(["date", "ticker"])
+    received = set(long["ticker"].unique())
+    missing = sorted(set(tickers) - received)
+    rows = long.groupby("ticker").size()
+    report = {
+        "source": source,
+        "requested": len(tickers),
+        "received": len(received),
+        "missing": missing,
+        "rows_dropped_no_close": int(before - len(long)),
+        "min_rows_per_ticker": int(rows.min()) if len(rows) else 0,
+        "thin_tickers": sorted(rows[rows < 60].index),  # under ~3 months of bars
+    }
+    if missing:
+        log.warning("no data returned for %d of %d tickers: %s%s", len(missing),
+                    len(tickers), ", ".join(missing[:10]),
+                    " ..." if len(missing) > 10 else "")
+    if report["thin_tickers"]:
+        log.warning("%d tickers have fewer than 60 bars: %s", len(report["thin_tickers"]),
+                    ", ".join(report["thin_tickers"][:10]))
     long.to_parquet(path, index=False)
+    long.attrs["load_report"] = report
     return long
 
 

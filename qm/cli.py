@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from . import audit as au
 from . import backtest as bt
 from . import stats
 from .config import FactorLabConfig, ResearchConfig
@@ -205,6 +206,39 @@ def cmd_research(a: argparse.Namespace) -> None:
         print(f"\nSaved run to {out}")
 
 
+def cmd_audit(a: argparse.Namespace) -> None:
+    """Report what the data is, before anything measures what the strategy does."""
+    if a.demo:
+        ohlcv = demo_ohlcv(years=a.years)
+        requested = sorted(ohlcv["ticker"].unique())
+        print("Auditing SYNTHETIC data. This checks the audit itself, not real data.")
+    else:
+        start = pd.Timestamp.today() - pd.DateOffset(years=a.years)
+        requested = ever_members(start)
+        if a.limit:
+            requested = requested[: a.limit]
+            print(f"Sampling the first {a.limit} of the historical universe.")
+        print(f"Requesting {len(requested)} tickers over {a.years} years ...")
+        ohlcv = load_ohlcv(requested, a.years, refresh=a.refresh)
+    px = close_matrix(ohlcv)
+    report = au.run_audit(requested, ohlcv, px, synthetic=a.demo,
+                          sampled=bool(a.limit))
+    print()
+    print(au.format_report(report))
+    for name, table in report.tables.items():
+        if len(table):
+            print()
+            print(f"-- {name} ({len(table)} rows, first 15) --")
+            print(table.head(15).to_string())
+    if not a.no_save:
+        out = save_run("audit", {"years": a.years, "demo": a.demo, "limit": a.limit}, px,
+                       {k: v for k, v in report.tables.items() if len(v)})
+        print()
+        print(f"Saved audit to {out}")
+    if report.verdict == "BLOCKED":
+        raise SystemExit(2)
+
+
 def cmd_factor_lab(a: argparse.Namespace) -> None:
     _, px, members = _load(a.demo, a.years, not a.no_pit)
     cfg = FactorLabConfig()
@@ -287,6 +321,13 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--tax-long", type=float, default=0.0, help="long-term rate, e.g. 0.15")
     r.add_argument("--no-save", action="store_true")
     r.set_defaults(func=cmd_research)
+
+    d = sub.add_parser("audit", help="audit the data before measuring any performance")
+    common(d)
+    d.add_argument("--limit", type=int, help="audit only the first N tickers (quick check)")
+    d.add_argument("--refresh", action="store_true", help="re-download instead of using cache")
+    d.add_argument("--no-save", action="store_true")
+    d.set_defaults(func=cmd_audit)
 
     f = sub.add_parser("factor-lab", help="test candidate factors with multiple-testing control")
     common(f)

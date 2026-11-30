@@ -119,6 +119,7 @@ def backtest(panel: pd.DataFrame, score: pd.Series, top_frac: float = 0.10,
     if max_price is not None:
         df = df[df["price"] < max_price]
     rets: dict[pd.Timestamp, float] = {}
+    turnovers: list[float] = []
     prev = pd.Series(dtype=float)
     book = _TaxBook(tax) if tax is not None else None
     nav = 1.0
@@ -127,6 +128,7 @@ def backtest(panel: pd.DataFrame, score: pd.Series, top_frac: float = 0.10,
         n = max(1, int(len(g) * top_frac))
         w = pd.Series(1.0 / n, index=g["score"].nlargest(n).index)
         turnover = w.subtract(prev, fill_value=0).abs().sum()
+        turnovers.append(float(turnover))
         gross = float((w * g.loc[w.index, "fwd_ret"]).sum())
         tax_drag = book.rebalance(w, nav) if book is not None else 0.0
         rets[d] = gross - turnover * cost_bps / 1e4 - tax_drag
@@ -135,6 +137,9 @@ def backtest(panel: pd.DataFrame, score: pd.Series, top_frac: float = 0.10,
             nav *= 1 + rets[d]
         prev = w
     out = pd.Series(rets).sort_index()
+    # One-way turnover per month, averaged: the driver of both costs and tax.
+    out.attrs["turnover"] = float(np.mean(turnovers)) if turnovers else float("nan")
+    out.attrs["names_held"] = int(len(prev))
     if book is not None:
         out.attrs["tax_paid"] = book.tax_paid
         out.attrs["deferred_gain"] = book.deferred_gain
@@ -194,6 +199,8 @@ def summarize(r: pd.Series, name: str) -> dict:
         "max_dd": (eq / eq.cummax() - 1).min(),
         "months": len(r),
     }
+    if "turnover" in attrs:
+        out["turnover"] = attrs["turnover"]
     if "tax_paid" in attrs:
         out["tax_paid"] = attrs["tax_paid"]
         out["deferred"] = attrs["deferred_gain"]
