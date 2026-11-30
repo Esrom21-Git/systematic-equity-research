@@ -13,6 +13,7 @@ from . import backtest as bt
 from . import broker as bk
 from . import cycle as cy
 from . import evaluate as ev
+from . import report as rp
 from . import stats
 from .config import FactorLabConfig, ResearchConfig
 from .data import CACHE, close_matrix, demo_ohlcv, load_ohlcv
@@ -380,6 +381,19 @@ def cmd_paper(a: argparse.Namespace) -> None:
     print("Our ledger is the system of record; the broker is reconciled against it.")
 
 
+def cmd_report(a: argparse.Namespace) -> None:
+    """Generate the monthly report, keeping the four kinds of evidence apart."""
+    versions = [cy.version_for(s) for s in sorted(cy.STRATEGIES)]
+    text = rp.build(versions)
+    out = Path("research") / "reports"
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"{pd.Timestamp.now(tz='UTC'):%Y-%m-%d}_report.md"
+    path.write_text(text, encoding="utf-8")
+    print(text)
+    print()
+    print(f"Written to {path}")
+
+
 def cmd_factor_lab(a: argparse.Namespace) -> None:
     _, px, members = _load(a.demo, a.years, not a.no_pit)
     cfg = FactorLabConfig()
@@ -480,6 +494,9 @@ def main(argv: list[str] | None = None) -> None:
     pp.add_argument("--broker", choices=["sim", "alpaca"], default="sim",
                     help="sim needs no credentials and no network (default)")
     pp.set_defaults(func=cmd_paper)
+
+    rr = sub.add_parser("report", help="generate the monthly report")
+    rr.set_defaults(func=cmd_report)
 
     f = sub.add_parser("factor-lab", help="test candidate factors with multiple-testing control")
     common(f)

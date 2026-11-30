@@ -11,7 +11,7 @@ Research only. Not investment advice. No real money before a forward paper-tradi
 ```bash
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -e ".[data,dev]"
-pytest                                   # 83 tests, incl. lookahead checks on every signal
+pytest                                   # 206 tests, incl. lookahead checks on every signal
 qm research --demo                       # full pipeline offline on synthetic data
 qm research                              # real data: point-in-time S&P 500, 10 years
 qm research --max-price 100              # restrict picks to stocks under $100
@@ -87,6 +87,20 @@ with `--allow-contaminated`. That restriction is the reason our own model exists
 | `qm/stats.py` | IC, t-stats, Holm, probabilistic and deflated Sharpe ratio |
 | `qm/backtest.py` | Top-decile monthly backtest with turnover costs and capital gains tax |
 | `qm/runs.py` | Saves config, data fingerprint and git commit with every run |
+
+### Research and paper trading
+
+```bash
+qm audit                                 # what the data is, before measuring anything
+qm evaluate                              # the frozen exploratory evaluation
+qm paper --broker sim                    # one paper cycle, no credentials needed
+qm report                                # the monthly report
+```
+
+- [research/FREEZE.md](research/FREEZE.md) - the frozen evaluation specification
+- [research/STATISTICS.md](research/STATISTICS.md) - PSR, DSR, and the effective
+  trial-count estimator, with its inputs and limitations
+- [paper/README.md](paper/README.md) - the forward paper record and its guards
 
 See [DESIGN.md](DESIGN.md) for the methodology, decisions, and known threats to validity.
 

@@ -1,0 +1,252 @@
+"""The monthly report. Its first job is to keep four kinds of evidence apart.
+
+Conflating these is how a paper record turns into a claim it cannot support, so the
+report is built in four labelled sections and refuses to merge them:
+
+1. **Historical findings** — backtests on past data. Preliminary, bounded by the data
+   audit, and the only section with enough observations to say anything statistical.
+2. **Simulator results** — what the internal `SimBroker` did. Deterministic fills at a
+   supplied mark. Evidence that the machinery works, and nothing about markets.
+3. **Broker integration** — the Alpaca adapter. Reported as untested until a real
+   submission, fill recovery and reconciliation have actually happened.
+4. **Forward performance** — realised returns from the paper record. Requires a
+   completed holding period; until one exists this section reports that it is empty
+   rather than computing something from a single rebalance.
+
+Everything here is read from committed state: the ledgers, the saved runs, and the
+audit. Nothing is recomputed in a way that could disagree with what was recorded.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pandas as pd
+
+from .ledger import PAPER_DIR, Ledger
+
+log = logging.getLogger(__name__)
+
+NL = chr(10)
+
+
+@dataclass
+class Section:
+    title: str
+    status: str
+    lines: list[str] = field(default_factory=list)
+
+    def render(self) -> str:
+        head = f"## {self.title}{NL}{NL}**Status: {self.status}**"
+        body = NL.join(self.lines) if self.lines else "_Nothing to report._"
+        return f"{head}{NL}{NL}{body}"
+
+
+def _ledger_summary(version: str, root: Path = PAPER_DIR) -> dict:
+    led = Ledger(version, root=root)
+    records = led.read()
+    if not records:
+        return {"version": version, "exists": False}
+    kinds: dict[str, int] = {}
+    for r in records:
+        kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
+    cycles = sorted({r.get("cycle") for r in records if r.get("cycle")}
+                    - {"qualification"})
+    quals = led.read("qualification")
+    incidents = led.read("incident")
+    snaps = led.read("snapshot")
+    return {
+        "version": version,
+        "exists": True,
+        "records": len(records),
+        "kinds": kinds,
+        "cycles": cycles,
+        "integrity": led.verify() or ["OK"],
+        "qualified": [q.get("status") for q in quals],
+        "incidents": [f"[{i.get('severity')}] {i.get('problem')}" for i in incidents],
+        "positions": len(led.positions()),
+        "cash": led.cash(),
+        "last_snapshot": snaps[-1] if snaps else None,
+        "fills": kinds.get("fill", 0),
+    }
+
+
+def forward_performance(version: str, root: Path = PAPER_DIR) -> tuple[str, list[str]]:
+    """Realised forward returns, or an explicit statement that none exist yet.
+
+    A return needs two marks on the same book. One rebalance gives one mark, so any
+    number computed from it would be an artefact of the opening trade rather than
+    performance. This returns the reason instead.
+    """
+    led = Ledger(version, root=root)
+    snaps = [s for s in led.read("snapshot") if "equity" in s]
+    if len(snaps) < 2:
+        return "no observations yet", [
+            f"`{version}` has {len(snaps)} equity snapshot(s). A return needs two "
+            f"marks on the same book, so no forward performance can be computed.",
+        ]
+    eq = pd.Series({s["cycle"]: float(s["equity"]) for s in snaps}).sort_index()
+    rets = eq.pct_change().dropna()
+    return f"{len(rets)} monthly observation(s)", [
+        f"- equity path: {', '.join(f'{k}: {v:,.2f}' for k, v in eq.items())}",
+        f"- monthly returns: {', '.join(f'{k}: {v:+.2%}' for k, v in rets.items())}",
+        "",
+        "Too few observations for any statistical statement; reported as a record "
+        "of what happened, not as evidence.",
+    ]
+
+
+def latest_run(kind: str, root: Path = Path("research") / "runs") -> dict | None:
+    if not root.exists():
+        return None
+    runs = sorted(d for d in root.iterdir() if d.is_dir() and d.name.endswith(kind))
+    if not runs:
+        return None
+    meta = runs[-1] / "run.json"
+    out = {"path": str(runs[-1])}
+    if meta.exists():
+        out |= json.loads(meta.read_text(encoding="utf-8"))
+    return out
+
+
+def _excess_table(run_dir: Path) -> list[str]:
+    """Render the saved benchmark-relative tables, whatever windows they cover."""
+    rows: list[str] = []
+    files = sorted(run_dir.glob("*_excess.csv"))
+    if not files:
+        return rows
+    rows += ["| Window | Strategy | Excess/yr | t | IR | Months |",
+             "|---|---|---|---|---|---|"]
+    for f in files:
+        window = f.name.replace("_excess.csv", "")
+        df = pd.read_csv(f, index_col=0)
+        for name, r in df.iterrows():
+            rows.append(
+                f"| {window} | `{name}` | {float(r['excess_ann']):+.2%} | "
+                f"{float(r['t_stat']):+.2f} | {float(r['info_ratio']):+.2f} | "
+                f"{int(r['months'])} |")
+    return rows
+
+
+def build(versions: list[str], root: Path = PAPER_DIR) -> str:
+    stamp = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M UTC")
+    parts = [f"# Monthly report{NL}{NL}Generated {stamp}.", ""]
+    parts.append(
+        "Four kinds of evidence are kept separate below. They are not "
+        "interchangeable, and only the historical section has enough observations "
+        "to support a statistical claim.")
+    parts.append("")
+
+    # ---- 1. historical -------------------------------------------------------
+    hist = Section("1. Historical findings (backtest)", "preliminary; no demonstrated edge")
+    run = latest_run("evaluate")
+    hist.lines.append(
+        "From the frozen specification in `research/FREEZE.md`, read back from the "
+        "saved run rather than written down here, so these figures cannot go stale.")
+    hist.lines.append("")
+    if run is None:
+        hist.status = "no saved evaluation found"
+        hist.lines.append("No `*_evaluate` run exists under `research/runs/`. "
+                          "Run `qm evaluate` to produce one.")
+    else:
+        table = _excess_table(Path(run["path"]))
+        if table:
+            hist.lines += table
+        else:
+            hist.lines.append(
+                f"Saved run `{run['path']}` has no excess tables to read.")
+        hist.lines += [
+            "",
+            "Judged against the frozen t >= 2.0 hurdle. Tracking error is an order of "
+            "magnitude larger than the excess, so the uncertainty swamps the estimate.",
+            "",
+            "Data audit verdict **PRELIMINARY**: index members with no data at all are "
+            "absent from the universe entirely, including SIVB and FRC, two banks that "
+            "failed in 2023 whose near-total losses are exactly the downside a "
+            "long-only book would have taken. See `research/coverage_by_month.csv`.",
+            "",
+            "The sealed holdout has **not** been examined.",
+            "",
+            f"Source: `{run['path']}` (git `{run.get('git', 'unknown')}`).",
+        ]
+    parts.append(hist.render())
+    parts.append("")
+
+    # ---- 2. simulator --------------------------------------------------------
+    sim = Section("2. Simulator results (internal)",
+                  "machinery exercised; says nothing about markets")
+    sim.lines += [
+        "Fills come from `qm.broker.SimBroker`: deterministic, at a supplied mark, "
+        "with assumed slippage. No venue is involved.",
+        "",
+    ]
+    for v in versions:
+        s = _ledger_summary(v, root)
+        if not s["exists"]:
+            sim.lines.append(f"- `{v}`: no ledger.")
+            continue
+        sim.lines.append(
+            f"- `{v}`: {s['records']} records, cycles {s['cycles'] or 'none'}, "
+            f"{s['fills']} fills, {s['positions']} positions, "
+            f"cash {s['cash']:,.2f}, integrity {', '.join(s['integrity'])}")
+        for q in s["qualified"]:
+            sim.lines.append(f"  - qualified: {q}")
+        for i in s["incidents"][:6]:
+            sim.lines.append(f"  - incident {i}")
+    parts.append(sim.render())
+    parts.append("")
+
+    # ---- 3. broker integration ----------------------------------------------
+    broker = Section("3. Broker integration (Alpaca paper)", "UNTESTED")
+    broker.lines += [
+        "The adapter is written and credential-gated. It has never made a call, so "
+        "none of the following is verified against the venue:",
+        "",
+        "- order submission and acceptance",
+        "- `filled_qty` / `filled_avg_price` semantics on a partially filled order",
+        "- per-asset `tradable` and `fractionable` flags",
+        "- `get_order_by_client_id` lookup used for interrupted-submission recovery",
+        "- account and position reporting used for reconciliation",
+        "",
+        "All of these are currently verified only against the internal simulator, "
+        "which was written to the documented API and may differ from it. The next "
+        "broker milestone is a real paper submission, fill recovery and "
+        "reconciliation.",
+    ]
+    parts.append(broker.render())
+    parts.append("")
+
+    # ---- 4. forward performance ---------------------------------------------
+    fwd = Section("4. Forward performance", "no observations yet")
+    statuses = []
+    for v in versions:
+        status, lines = forward_performance(v, root)
+        statuses.append(status)
+        fwd.lines.append(f"**`{v}`** - {status}")
+        fwd.lines += [f"  {line}" for line in lines]
+        fwd.lines.append("")
+    if all(s == "no observations yet" for s in statuses):
+        fwd.status = "no observations yet"
+        fwd.lines.append(
+            "A monthly performance observation requires the holding period after a "
+            "rebalance to elapse. None has. The first internal simulated rebalance "
+            "is an operational result, not a performance one.")
+    else:
+        fwd.status = "; ".join(statuses)
+    parts.append(fwd.render())
+    parts.append("")
+
+    parts.append("## What this report does not say")
+    parts.append("")
+    parts.append(NL.join([
+        "- It does not claim an edge. The historical result is inconclusive and the "
+        "forward record is empty.",
+        "- It does not claim the broker integration works. It has never run.",
+        "- It does not treat simulator fills as market evidence.",
+        "- It does not combine the four sections into a single performance number, "
+        "because they are different kinds of claim.",
+    ]))
+    return NL.join(parts) + NL

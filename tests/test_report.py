@@ -1,0 +1,118 @@
+"""The report must keep four kinds of evidence apart and overclaim none of them."""
+
+import json
+
+import pandas as pd
+import pytest
+
+from qm import report as rp
+from qm.ledger import Ledger
+
+
+@pytest.fixture
+def paper_root(tmp_path):
+    led = Ledger("demo-v1", root=tmp_path)
+    led.open_ledger(100_000.0, {"rule": "example"})
+    return tmp_path
+
+
+def test_forward_performance_refuses_to_compute_from_one_mark(paper_root):
+    """One rebalance gives one mark. A return needs two."""
+    led = Ledger("demo-v1", root=paper_root)
+    led.append("snapshot", {"cash": 1.0, "equity": 100_000.0}, cycle="2026-11")
+    status, lines = rp.forward_performance("demo-v1", root=paper_root)
+    assert status == "no observations yet"
+    assert any("needs two marks" in line for line in lines)
+
+
+def test_forward_performance_reports_a_return_once_two_marks_exist(paper_root):
+    led = Ledger("demo-v1", root=paper_root)
+    led.append("snapshot", {"cash": 1.0, "equity": 100_000.0}, cycle="2026-11")
+    led.append("snapshot", {"cash": 1.0, "equity": 102_000.0}, cycle="2026-12")
+    status, lines = rp.forward_performance("demo-v1", root=paper_root)
+    assert status == "1 monthly observation(s)"
+    assert any("+2.00%" in line for line in lines)
+    assert any("Too few observations" in line for line in lines)
+
+
+def test_forward_section_is_empty_when_nothing_has_elapsed(paper_root):
+    led = Ledger("demo-v1", root=paper_root)
+    led.append("snapshot", {"cash": 1.0, "equity": 100_000.0}, cycle="2026-11")
+    text = rp.build(["demo-v1"], root=paper_root)
+    forward = text.split("## 4. Forward performance")[1]
+    assert "no observations yet" in forward
+    assert "operational result, not a performance one" in forward
+
+
+def test_broker_section_is_marked_untested(paper_root):
+    text = rp.build(["demo-v1"], root=paper_root)
+    broker = text.split("## 3. Broker integration")[1].split("## 4.")[0]
+    assert "UNTESTED" in broker
+    assert "never made a call" in broker
+    assert "get_order_by_client_id" in broker
+
+
+def test_simulator_section_disclaims_market_evidence(paper_root):
+    text = rp.build(["demo-v1"], root=paper_root)
+    sim = text.split("## 2. Simulator results")[1].split("## 3.")[0]
+    assert "says nothing about markets" in sim
+    assert "No venue is involved" in sim
+
+
+def test_the_four_sections_are_present_and_ordered(paper_root):
+    text = rp.build(["demo-v1"], root=paper_root)
+    want = ["## 1. Historical findings", "## 2. Simulator results",
+            "## 3. Broker integration", "## 4. Forward performance"]
+    positions = [text.index(h) for h in want]
+    assert positions == sorted(positions), "sections must stay in order"
+
+
+def test_report_states_what_it_does_not_say(paper_root):
+    text = rp.build(["demo-v1"], root=paper_root)
+    tail = text.split("## What this report does not say")[1]
+    assert "does not claim an edge" in tail
+    assert "does not claim the broker integration works" in tail
+    assert "does not combine the four sections" in tail
+
+
+def test_historical_section_says_so_when_no_run_exists(paper_root, monkeypatch):
+    monkeypatch.setattr(rp, "latest_run", lambda *a, **k: None)
+    text = rp.build(["demo-v1"], root=paper_root)
+    hist = text.split("## 1. Historical findings")[1].split("## 2.")[0]
+    assert "no saved evaluation found" in hist
+    assert "Run `qm evaluate`" in hist
+
+
+def test_historical_figures_are_read_from_the_run_not_hardcoded(paper_root, tmp_path,
+                                                               monkeypatch):
+    """Writing the numbers into the source let them go stale once already."""
+    run = tmp_path / "fake_evaluate"
+    run.mkdir()
+    pd.DataFrame(
+        {"excess_ann": [0.1234], "t_stat": [9.87], "info_ratio": [1.5],
+         "months": [42]}, index=["made_up_strategy"],
+    ).to_csv(run / "primary_excess.csv")
+    (run / "run.json").write_text(json.dumps({"git": "deadbeef"}), encoding="utf-8")
+    monkeypatch.setattr(rp, "latest_run",
+                        lambda *a, **k: {"path": str(run), "git": "deadbeef"})
+    text = rp.build(["demo-v1"], root=paper_root)
+    assert "made_up_strategy" in text, "figures must come from the saved run"
+    assert "+12.34%" in text and "+9.87" in text
+    assert "deadbeef" in text
+
+
+def test_ledger_qualification_and_integrity_are_surfaced(paper_root):
+    led = Ledger("demo-v1", root=paper_root)
+    led.append("qualification", {"status": "operational test, NOT the formal record"},
+               cycle="qualification")
+    led.append("incident", {"severity": "alert", "problem": "something went wrong"},
+               cycle="2026-11")
+    text = rp.build(["demo-v1"], root=paper_root)
+    assert "operational test, NOT the formal record" in text
+    assert "something went wrong" in text
+    assert "integrity OK" in text
+
+
+def test_missing_ledger_is_reported_not_skipped(paper_root):
+    text = rp.build(["demo-v1", "absent-v9"], root=paper_root)
+    assert "`absent-v9`: no ledger." in text
