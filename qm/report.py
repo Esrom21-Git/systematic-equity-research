@@ -60,7 +60,9 @@ def _ledger_summary(version: str, root: Path = PAPER_DIR) -> dict:
     quals = led.read("qualification")
     incidents = led.read("incident")
     snaps = led.read("snapshot")
+    skips = led.read("skip")
     return {
+        "skips": [(r.get("cycle"), r.get("reason")) for r in skips],
         "version": version,
         "exists": True,
         "records": len(records),
@@ -314,6 +316,8 @@ def build(versions: list[str], root: Path = PAPER_DIR, run_id: str | None = None
             f"- `{v}`: {s['records']} records, cycles {s['cycles'] or 'none'}, "
             f"{s['fills']} fills, {s['positions']} positions, "
             f"cash {s['cash']:,.2f}, integrity {', '.join(s['integrity'])}")
+        for cyc, reason in s.get("skips", []):
+            sim.lines.append(f"  - **{cyc} skipped**: {reason}")
         for q in s["qualified"]:
             sim.lines.append(f"  - qualified: {q}")
         for i in s["incidents"][:6]:
@@ -350,6 +354,21 @@ def build(versions: list[str], root: Path = PAPER_DIR, run_id: str | None = None
 
     # ---- 4. forward performance ---------------------------------------------
     fwd = Section("4. Forward performance", "no observations yet")
+    all_skips = []
+    for v in versions:
+        all_skips += _ledger_summary(v, root).get("skips", [])
+    if all_skips:
+        fwd.lines += ["**Skipped cycles.** These months are part of the record. No "
+                      "return is attributed to them and none has been backfilled.",
+                      "",
+                      "| Cycle | Reason |", "|---|---|"]
+        seen = set()
+        for cyc, reason in all_skips:
+            if cyc in seen:
+                continue
+            seen.add(cyc)
+            fwd.lines.append(f"| {cyc} | {reason} |")
+        fwd.lines.append("")
     statuses = []
     for v in versions:
         status, lines = forward_performance(v, root)

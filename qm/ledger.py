@@ -56,6 +56,8 @@ KINDS = (
     "dividend",      # cash dividend received
     "snapshot",      # our computed positions and cash at a point in time
     "reconcile",     # comparison of our snapshot against the broker's
+    "skip",          # a cycle deliberately not traded, with its reason. The month
+                     # stays in reporting and no return is ever backfilled for it.
     "incident",      # anything operational that needs a human: staleness, mismatch
 )
 

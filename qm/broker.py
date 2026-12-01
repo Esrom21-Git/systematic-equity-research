@@ -221,6 +221,9 @@ class SimBroker:
             self._accepted[o.client_order_id] = {
                 "ticker": o.ticker, "side": o.side, "filled_qty": o.qty,
                 "filled_avg_price": price, "status": "filled"}
+            # A filled order is no longer open, so it stops reserving buying power.
+            self._open = [x for x in self._open
+                          if x.get("client_order_id") != o.client_order_id]
             if o.ticker in self.drop_after_accept:
                 log.warning("connection dropped after %s %s was accepted",
                             o.side, o.ticker)

@@ -32,13 +32,29 @@ Not a monthly cycle, and not a performance observation. Specifically:
 - A performance observation needs the subsequent holding period, which has not elapsed.
 
 The formal record begins at the first cycle that passes `qm.market_calendar.timing_gate`
-— the month's final session closed and its bar present. Earlier entries stay exactly as
-written; the qualification is appended, not substituted.
+— the month's final session closed and its bar present — **and** broker acceptance.
+
+**2026-12 is recorded as skipped: broker acceptance incomplete.** The December 1 window
+offered only five minutes of regular session before it opened (open 14:30 UTC, window
+14:35–14:45 UTC), which is not enough room to complete acceptance without rushing it.
+The month stays in the monthly report and **no return is backfilled** for it; a skipped
+month is part of the forward record, not a gap to paper over.
+
+The next eligible window is derived from the calendar, not assumed: December's final
+session is **Thursday 2026-12-31** (closing 21:00 UTC), 2027-01-01 is not a session, so
+the next session is **Monday 2027-01-04** and the window is **14:35–14:45 UTC**, i.e.
+**06:35–06:45 Pacific**.
+
+Earlier entries stay exactly as written; qualifications and skips are appended, never
+substituted.
 
 ## Running a cycle
 
 ```bash
 qm paper --broker sim            # no credentials, no network; deterministic fills
+qm broker-check                  # acceptance 1: read-only, submits nothing
+qm broker-test --yes             # acceptance 2: whole-share AND fractional probes
+qm skip --cycle 2026-12 --reason "..."   # record a month as deliberately not traded
 qm paper --broker alpaca         # needs .env with paper credentials
 ```
 
@@ -85,6 +101,36 @@ The dry run that exposed the first two is preserved in `dryrun/`.
    charged. Hence the 0.5% buffer.
 3. **The month-end timing rule was not enforced at all**, which produced the qualified
    2026-11 entries above.
+
+## When broker acceptance counts as passed
+
+Three outcomes, not two. **`incomplete` is not a pass**: a probe submitted while the
+market is closed is accepted and queued, which demonstrates nothing about fills,
+positions or cash. Calling that a pass would retire the risk on paper without retiring
+it in fact.
+
+A run passes only when **all six** hold:
+
+1. the probe is retrievable by our own `client_order_id`;
+2. the buy filled, at a quantity and price the venue confirms;
+3. the unwind filled too;
+4. the ending position equals the starting position;
+5. the cash change is explained by the fills and any fees, within 0.01;
+6. no probe order is left open at the venue.
+
+On a timeout, the original order is **looked up, never resubmitted** — a resubmission
+under a new id could double the position. `pending_cancel` is treated as still in
+flight rather than terminal, because the venue may yet fill it.
+
+**Whole-share and fractional are separate checks.** A one-share SPY probe exercises
+whole-share execution only, and Alpaca marks fractional eligibility per asset, so it
+says nothing about the fractional path the strategy actually submits. `qm broker-test`
+runs both and records them independently; the benchmark is not ready until the
+fractional probe passes.
+
+Isolation is at the account level, not the file level: the probe moves real paper
+positions and cash, so it is unwound and the residual reported, leaving a known
+starting balance. A separate paper account is cleaner still.
 
 ## What this is not
 

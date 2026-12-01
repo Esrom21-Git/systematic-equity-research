@@ -429,17 +429,60 @@ def cmd_broker_test(a: argparse.Namespace) -> None:
         raise SystemExit("read-only checks must pass before submitting anything")
     if not a.yes:
         raise SystemExit(
-            f"This submits a real paper order: buy {a.qty:g} {a.ticker}. "
+            f"This submits real paper orders: {a.qty:g} {a.ticker} whole-share "
+            f"and {a.fractional_qty:g} {a.ticker} fractional, each unwound. "
             f"Re-run with --yes to proceed. It writes to paper/integration/, "
             f"never to a strategy ledger.")
-    r = acc.integration_test(broker, ticker=a.ticker, qty=a.qty)
-    _show(r, "integration test")
+    results = acc.acceptance_suite(broker, whole_ticker=a.ticker,
+                                   fractional_ticker=a.ticker,
+                                   fractional_qty=a.fractional_qty)
+    for label, r in results.items():
+        _show(r, f"{label} probe")
     print()
     print(f"Ledger: {acc.INTEGRATION_ROOT / acc.INTEGRATION_VERSION / 'ledger.jsonl'}")
+    statuses = {k: v.status for k, v in results.items()}
+    print(f"Outcome: {statuses}")
+    if any(v == "fail" for v in statuses.values()):
+        print("A failure means do not proceed. Fix the cause and rerun.")
+        raise SystemExit(2)
+    if any(v == "incomplete" for v in statuses.values()):
+        print("Incomplete is not a pass: rerun during a regular session. A queued")
+        print("order proves nothing about fills, positions or cash.")
+        raise SystemExit(3)
+    print("Both probes passed. The benchmark path (fractional) is now exercised.")
     print("Next: qm report, then a formal rebalance only once the data gate and")
     print("execution window also pass.")
-    if not r.passed:
-        raise SystemExit(2)
+
+
+def cmd_skip(a: argparse.Namespace) -> None:
+    """Record a cycle as deliberately not traded, with its reason.
+
+    The month stays in the monthly report and no return is backfilled for it: a
+    skipped month is a real part of the forward record, not a gap to be papered over.
+    """
+    from .ledger import Ledger
+
+    for strategy in sorted(cy.STRATEGIES):
+        version = cy.version_for(strategy)
+        led = Ledger(version)
+        if not led.path.exists():
+            led.open_ledger(cy.PAPER_RULES["starting_cash"],
+                            cy.PAPER_RULES | {"strategy": strategy})
+        already = [r for r in led.read("skip") if r.get("cycle") == a.cycle]
+        if already:
+            print(f"{version}: {a.cycle} is already recorded as skipped; "
+                  f"leaving it unchanged")
+            continue
+        led.append("skip", {
+            "reason": a.reason,
+            "traded": False,
+            "return_backfilled": False,
+            "include_in_reporting": True,
+            "note": "no orders were submitted for this cycle",
+        }, cycle=a.cycle)
+        print(f"{version}: recorded {a.cycle} as skipped - {a.reason}")
+    print()
+    print("These months remain in the monthly report with no return attributed.")
 
 
 def cmd_report(a: argparse.Namespace) -> None:
@@ -580,10 +623,20 @@ def main(argv: list[str] | None = None) -> None:
     bt = sub.add_parser("broker-test",
                         help="acceptance step 2: submit ONE small paper order and reconcile")
     bt.add_argument("--ticker", default=acc.DEFAULT_PROBE)
-    bt.add_argument("--qty", type=float, default=acc.DEFAULT_QTY)
+    bt.add_argument("--qty", type=float, default=acc.DEFAULT_QTY,
+                    help="whole-share probe size (default 1)")
+    bt.add_argument("--fractional-qty", type=float, default=acc.DEFAULT_FRACTIONAL_QTY,
+                    help="fractional probe size; the strategy submits fractions, so "
+                         "this is the path that must pass before the benchmark is ready")
     bt.add_argument("--yes", action="store_true",
                     help="required: confirms a real paper order will be submitted")
     bt.set_defaults(func=cmd_broker_test)
+
+    sk = sub.add_parser("skip",
+                        help="record a cycle as deliberately not traded, with a reason")
+    sk.add_argument("--cycle", required=True, help="the cycle id, e.g. 2026-12")
+    sk.add_argument("--reason", required=True)
+    sk.set_defaults(func=cmd_skip)
 
     rr = sub.add_parser("report", help="generate the monthly report")
     rr.add_argument("--supersedes-reason",

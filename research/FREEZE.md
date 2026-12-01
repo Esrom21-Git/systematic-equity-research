@@ -155,3 +155,12 @@ reason and date. An empty log is the claim that nothing changed.
   the window table above are the pre-correction values and are left as written.
 
   Conclusion unchanged: both strategies inconclusive. The holdout remains sealed.
+
+- **2026-12-01 — December skipped, specification unchanged.** The 2026-11-30 signal
+  was valid but its execution window (2026-12-01 14:35–14:45 UTC) began five minutes
+  after the regular open, leaving no room to complete broker acceptance without
+  rushing it. Recorded in every ledger as `skip` with the reason "skipped: broker
+  acceptance incomplete", kept in the monthly report, and **no return backfilled**.
+  Per the frozen rule the next eligible window is 2027-01-04 14:35–14:45 UTC, derived
+  from the exchange calendar: December's final session is 2026-12-31 and 2027-01-01 is
+  a holiday. No rule changed; this is the skip rule operating as written.

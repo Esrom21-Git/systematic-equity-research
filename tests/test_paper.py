@@ -668,21 +668,23 @@ def test_read_only_check_fails_on_a_blocked_account():
     assert any("blocked" in f for f in r.findings)
 
 
-def test_integration_test_submits_looks_up_and_reconciles(tmp_path):
+def test_integration_test_meets_every_pass_criterion(tmp_path):
+    """All six criteria, or it is not a pass."""
     from qm import acceptance as acc
     b = bk.SimBroker(prices=pd.Series({"SPY": 500.0}), cash=50_000.0)
     r = acc.integration_test(b, ticker="SPY", qty=1.0, root=tmp_path,
                              poll_attempts=1, poll_seconds=0)
-    assert r.passed, r.findings
-    assert any("retrieved by client_order_id" in f for f in r.findings)
-    assert any("position reconciles" in f for f in r.findings)
+    assert r.status == "pass", r.findings
+    assert any("retrieved by client_order_id" in f for f in r.findings)   # 1
+    assert any("buy filled" in f for f in r.findings)                     # 2
+    assert any("unwind filled" in f for f in r.findings)                  # 3
+    assert any("position restored" in f for f in r.findings)              # 4
+    assert any("cash explained" in f for f in r.findings)                 # 5
+    assert any("no probe orders remain open" in f for f in r.findings)    # 6
+    assert r.detail["cash"]["unexplained_residual"] == pytest.approx(0.0, abs=1e-9)
     led = Ledger(acc.INTEGRATION_VERSION, root=tmp_path)
     assert led.verify() == []
-    # The probe is unwound, so the book ends flat: separate files are not isolation,
-    # because the order moved real paper positions and cash.
     assert led.positions().empty, "the probe must be closed, not left open"
-    assert any("probe unwound" in f for f in r.findings)
-    assert "test_cost" in r.detail
 
 
 def test_integration_test_fails_when_lookup_returns_nothing(tmp_path):
@@ -776,8 +778,12 @@ def test_simulator_and_adapter_agree_on_buying_power_keys():
 # -- market hours --------------------------------------------------------------
 
 
-def test_closed_market_makes_a_non_fill_a_note_not_a_failure(tmp_path):
-    """A regular-session order submitted overnight queues until the open."""
+def test_closed_market_non_fill_is_incomplete_not_a_pass(tmp_path):
+    """A queued order proves nothing about fills, positions or cash.
+
+    Calling it a pass would retire the risk on paper without retiring it in fact,
+    so the run is incomplete and has to be repeated during a regular session.
+    """
     from qm import acceptance as acc
 
     class Closed(bk.SimBroker):
@@ -798,10 +804,11 @@ def test_closed_market_makes_a_non_fill_a_note_not_a_failure(tmp_path):
     b = Closed(prices=pd.Series({"SPY": 500.0}), cash=50_000.0)
     r = acc.integration_test(b, ticker="SPY", qty=1.0, root=tmp_path,
                              poll_attempts=1, poll_seconds=0)
-    assert r.passed, "a queued order is not an integration failure"
+    assert r.status == "incomplete", "not a pass, and not a failure either"
+    assert not r.passed
     assert any("market is CLOSED" in f for f in r.findings)
-    assert any("expected with the market closed" in f for f in r.findings)
-    assert any("need an open session" in u for u in r.unverified)
+    assert any("Rerun during a regular session" in f for f in r.findings)
+    assert any("reconciliation against the venue" in u for u in r.unverified)
 
 
 def test_read_only_check_reports_market_and_margin():
@@ -834,5 +841,111 @@ def test_unwind_failure_is_a_hard_failure(tmp_path):
     b = StuckSell(prices=pd.Series({"SPY": 500.0}), cash=50_000.0)
     r = acc.integration_test(b, ticker="SPY", qty=1.0, root=tmp_path,
                              poll_attempts=1, poll_seconds=0)
-    assert not r.passed
-    assert any("close it before initialising" in f for f in r.findings)
+    assert r.status == "fail"
+    assert any("must be closed before the formal book" in f for f in r.findings)
+
+
+# -- the tightened criteria ----------------------------------------------------
+
+
+def test_unexplained_cash_change_is_a_failure(tmp_path):
+    """Criterion 5: a cash move the fills do not account for must not pass."""
+    from qm import acceptance as acc
+
+    class SkimsCash(bk.SimBroker):
+        def submit(self, orders):
+            fills = super().submit(orders)
+            self.cash -= 5.0          # an unexplained charge
+            return fills
+
+    b = SkimsCash(prices=pd.Series({"SPY": 500.0}), cash=50_000.0)
+    r = acc.integration_test(b, ticker="SPY", qty=1.0, root=tmp_path,
+                             poll_attempts=1, poll_seconds=0)
+    assert r.status == "fail"
+    assert any("is unexplained" in f for f in r.findings)
+    assert abs(r.detail["cash"]["unexplained_residual"]) > acc.CASH_TOLERANCE
+
+
+def test_a_probe_order_left_open_is_a_failure(tmp_path):
+    """Criterion 6: nothing of ours may remain working at the venue."""
+    from qm import acceptance as acc
+
+    class LeavesOpen(bk.SimBroker):
+        def submit(self, orders):
+            fills = super().submit(orders)
+            for o in orders:
+                self._open.append({"client_order_id": o.client_order_id,
+                                   "ticker": o.ticker, "side": o.side,
+                                   "qty": o.qty, "notional": 0.0,
+                                   "status": "pending_cancel"})
+            return fills
+
+    b = LeavesOpen(prices=pd.Series({"SPY": 500.0}), cash=50_000.0)
+    r = acc.integration_test(b, ticker="SPY", qty=1.0, root=tmp_path,
+                             poll_attempts=1, poll_seconds=0)
+    assert r.status == "fail"
+    assert any("still open at the venue" in f for f in r.findings)
+
+
+def test_pending_cancel_is_not_treated_as_terminal():
+    """Alpaca distinguishes pending_cancel from canceled; the venue may still fill."""
+    from qm import acceptance as acc
+    assert "pending_cancel" in acc.IN_FLIGHT
+    assert "pending_cancel" not in acc.TERMINAL
+    assert "canceled" in acc.TERMINAL and "cancelled" in acc.TERMINAL
+
+
+def test_a_failed_submission_looks_the_order_up_before_concluding(tmp_path):
+    """A timeout must never lead to a resubmission under a new id."""
+    from qm import acceptance as acc
+
+    class RaisesButAccepts(bk.SimBroker):
+        def submit(self, orders):
+            fills = super().submit(orders)       # the venue did accept it
+            if orders and orders[0].side == "buy":
+                raise TimeoutError("connection dropped after accept")
+            return fills
+
+    b = RaisesButAccepts(prices=pd.Series({"SPY": 500.0}), cash=50_000.0)
+    r = acc.integration_test(b, ticker="SPY", qty=1.0, root=tmp_path,
+                             poll_attempts=2, poll_seconds=0)
+    assert any("looking the order up before concluding" in f for f in r.findings)
+    assert any("retrieved by client_order_id" in f for f in r.findings)
+    # Exactly one buy, not two: the order was found, not resubmitted.
+    led = Ledger(acc.INTEGRATION_VERSION, root=tmp_path)
+    buys = [f for f in led.read("fill") if f["side"] == "buy"]
+    assert len(buys) == 1
+
+
+# -- fractional is a separate check -------------------------------------------
+
+
+def test_suite_runs_whole_share_and_fractional_separately(tmp_path):
+    """A one-share probe does not prove the fractional path the strategy uses."""
+    from qm import acceptance as acc
+    b = bk.SimBroker(prices=pd.Series({"SPY": 500.0}), cash=50_000.0)
+    out = acc.acceptance_suite(b, root=tmp_path, poll_attempts=1, poll_seconds=0)
+    assert set(out) == {"whole-share", "fractional"}
+    assert all(r.status == "pass" for r in out.values())
+    led = Ledger(acc.INTEGRATION_VERSION, root=tmp_path)
+    probes = {s.get("probe") for s in led.read("snapshot")}
+    assert probes == {"whole-share", "fractional"}, "recorded independently"
+
+
+def test_suite_skips_the_fractional_probe_if_whole_share_fails(tmp_path):
+    from qm import acceptance as acc
+    b = bk.SimBroker(prices=pd.Series({"SPY": 500.0}), not_tradable=("SPY",))
+    out = acc.acceptance_suite(b, root=tmp_path, poll_attempts=1, poll_seconds=0)
+    assert set(out) == {"whole-share"}
+    assert out["whole-share"].status == "fail"
+
+
+def test_fractional_probe_refuses_a_whole_share_only_asset(tmp_path):
+    """Alpaca marks fractional eligibility per asset, so this must be checked."""
+    from qm import acceptance as acc
+    b = bk.SimBroker(prices=pd.Series({"BRK-A": 700_000.0}), cash=1e9,
+                     whole_share_only=("BRK-A",))
+    r = acc.integration_test(b, ticker="BRK-A", qty=0.01, root=tmp_path,
+                             poll_attempts=1, poll_seconds=0, label="fractional")
+    assert r.status == "fail"
+    assert any("not fractionable" in f for f in r.findings)

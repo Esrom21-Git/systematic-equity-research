@@ -232,3 +232,36 @@ def test_a_failed_live_run_is_not_reported_as_verified(tmp_path):
     verified, lines = rp.broker_evidence(root=tmp_path)
     assert not verified
     assert any("FAIL" in line for line in lines)
+
+
+# -- skipped cycles stay in the record ----------------------------------------
+
+
+def test_a_skipped_cycle_appears_with_no_return_backfilled(paper_root):
+    led = Ledger("demo-v1", root=paper_root)
+    led.append("skip", {"reason": "skipped: broker acceptance incomplete",
+                        "traded": False, "return_backfilled": False,
+                        "include_in_reporting": True}, cycle="2026-12")
+    led.append("snapshot", {"cash": 1.0, "equity": 100_000.0}, cycle="2026-11")
+    text = rp.build(["demo-v1"], root=paper_root, run_id="r1")
+    forward = text.split("## 4. Forward performance")[1]
+    assert "| 2026-12 | skipped: broker acceptance incomplete |" in forward
+    assert "none has been backfilled" in forward
+    assert "no observations yet" in forward
+
+
+def test_a_skip_does_not_create_an_equity_mark(paper_root):
+    """A skipped month must not become a flat return."""
+    led = Ledger("demo-v1", root=paper_root)
+    led.append("snapshot", {"cash": 1.0, "equity": 100_000.0}, cycle="2026-11")
+    led.append("skip", {"reason": "acceptance incomplete"}, cycle="2026-12")
+    status, _ = rp.forward_performance("demo-v1", root=paper_root)
+    assert status == "no observations yet", "a skip is not a second mark"
+
+
+def test_skips_are_listed_in_the_simulator_section_too(paper_root):
+    led = Ledger("demo-v1", root=paper_root)
+    led.append("skip", {"reason": "acceptance incomplete"}, cycle="2026-12")
+    text = rp.build(["demo-v1"], root=paper_root, run_id="r1")
+    sim = text.split("## 2. Simulator results")[1].split("## 3.")[0]
+    assert "2026-12 skipped" in sim
