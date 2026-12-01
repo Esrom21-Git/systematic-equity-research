@@ -14,6 +14,7 @@ from . import backtest as bt
 from . import broker as bk
 from . import cycle as cy
 from . import evaluate as ev
+from . import market_calendar as mcal
 from . import report as rp
 from . import stats
 from .config import FactorLabConfig, ResearchConfig
@@ -455,34 +456,70 @@ def cmd_broker_test(a: argparse.Namespace) -> None:
 
 
 def cmd_skip(a: argparse.Namespace) -> None:
-    """Record a cycle as deliberately not traded, with its reason.
+    """Record a cycle as deliberately not traded, and still value the book.
 
-    The month stays in the monthly report and no return is backfilled for it: a
-    skipped month is a real part of the forward record, not a gap to be papered over.
+    Two separate facts, which must not be conflated. The skip record explains why
+    nothing traded. The month-end valuation says what happened to the portfolio
+    anyway: a book that fell from 100,000 to 97,000 with no trades and no cash flows
+    returned -3% that month, and omitting that would understate drawdowns and flatter
+    the record. A return is `N/A` only when there was no portfolio to value.
     """
     from .ledger import Ledger
 
-    for strategy in sorted(cy.STRATEGIES):
-        version = cy.version_for(strategy)
-        led = Ledger(version)
+    versions = [cy.version_for(s) for s in sorted(cy.STRATEGIES)]
+    ledgers = {v: Ledger(v) for v in versions}
+    for v, led in ledgers.items():
         if not led.path.exists():
+            strategy = v.rsplit("-", 1)[0]
             led.open_ledger(cy.PAPER_RULES["starting_cash"],
                             cy.PAPER_RULES | {"strategy": strategy})
-        already = [r for r in led.read("skip") if r.get("cycle") == a.cycle]
-        if already:
-            print(f"{version}: {a.cycle} is already recorded as skipped; "
-                  f"leaving it unchanged")
+
+    # Prices are only needed if something is actually held.
+    holders = {v: led for v, led in ledgers.items() if len(led.positions())}
+    prices, session = None, None
+    if holders:
+        _, px, _ = _load(a.demo, a.years, pit=True)
+        session = mcal.month_end_session(pd.Timestamp(f"{a.cycle}-01"))
+        if session not in px.index:
+            raise SystemExit(
+                f"cannot value {a.cycle}: the final session {session.date()} has no "
+                f"bar yet (prices end {px.index.max().date()}). A skipped month still "
+                f"needs a month-end valuation, so refusing to record a skip without "
+                f"one while {len(holders)} ledger(s) hold positions.")
+        prices = px.loc[session].dropna()
+        print(f"valuing at {session.date()} ({len(prices)} marks)")
+
+    for version, led in ledgers.items():
+        if [r for r in led.read("skip") if r.get("cycle") == a.cycle]:
+            print(f"{version}: {a.cycle} already recorded as skipped; unchanged")
             continue
+        held = led.positions()
+        if len(held):
+            snap = led.snapshot(prices)
+            led.append("snapshot", snap | {
+                "valuation_only": True,
+                "valued_at": str(session.date()),
+                "note": "month-end mark with no trades; the return for this month is "
+                        "real even though nothing was rebalanced",
+            }, cycle=a.cycle)
+            valued = f"valued at {snap.get('equity', float('nan')):,.2f}"
+        else:
+            valued = "no positions, so the return for this month is N/A"
         led.append("skip", {
             "reason": a.reason,
             "traded": False,
-            "return_backfilled": False,
             "include_in_reporting": True,
+            "valued": bool(len(held)),
+            "valuation_note": ("month-end mark recorded; the month has a real return"
+                               if len(held) else
+                               "no portfolio existed, so the return is N/A rather "
+                               "than zero"),
             "note": "no orders were submitted for this cycle",
         }, cycle=a.cycle)
-        print(f"{version}: recorded {a.cycle} as skipped - {a.reason}")
+        print(f"{version}: {a.cycle} skipped - {a.reason}; {valued}")
     print()
-    print("These months remain in the monthly report with no return attributed.")
+    print("Skipped months stay in the monthly report. A month with holdings carries")
+    print("its real return; only a month with no portfolio reports N/A.")
 
 
 def cmd_report(a: argparse.Namespace) -> None:
@@ -633,7 +670,8 @@ def main(argv: list[str] | None = None) -> None:
     bt.set_defaults(func=cmd_broker_test)
 
     sk = sub.add_parser("skip",
-                        help="record a cycle as deliberately not traded, with a reason")
+                        help="record a cycle as not traded, and value the book anyway")
+    common(sk)
     sk.add_argument("--cycle", required=True, help="the cycle id, e.g. 2026-12")
     sk.add_argument("--reason", required=True)
     sk.set_defaults(func=cmd_skip)

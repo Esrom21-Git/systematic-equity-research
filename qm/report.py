@@ -62,7 +62,8 @@ def _ledger_summary(version: str, root: Path = PAPER_DIR) -> dict:
     snaps = led.read("snapshot")
     skips = led.read("skip")
     return {
-        "skips": [(r.get("cycle"), r.get("reason")) for r in skips],
+        "skips": [(r.get("cycle"), r.get("reason"), bool(r.get("valued")))
+                  for r in skips],
         "version": version,
         "exists": True,
         "records": len(records),
@@ -86,6 +87,8 @@ def forward_performance(version: str, root: Path = PAPER_DIR) -> tuple[str, list
     performance. This returns the reason instead.
     """
     led = Ledger(version, root=root)
+    # A valuation-only snapshot from a skipped month counts: no trades happened, but
+    # the book still moved, and that movement is part of the forward record.
     snaps = [s for s in led.read("snapshot") if "equity" in s]
     if len(snaps) < 2:
         return "no observations yet", [
@@ -316,8 +319,11 @@ def build(versions: list[str], root: Path = PAPER_DIR, run_id: str | None = None
             f"- `{v}`: {s['records']} records, cycles {s['cycles'] or 'none'}, "
             f"{s['fills']} fills, {s['positions']} positions, "
             f"cash {s['cash']:,.2f}, integrity {', '.join(s['integrity'])}")
-        for cyc, reason in s.get("skips", []):
-            sim.lines.append(f"  - **{cyc} skipped**: {reason}")
+        for cyc, reason, valued in s.get("skips", []):
+            sim.lines.append(
+                f"  - **{cyc} skipped**: {reason}"
+                + (" (month-end valuation recorded)" if valued
+                   else " (no portfolio, so no valuation)"))
         for q in s["qualified"]:
             sim.lines.append(f"  - qualified: {q}")
         for i in s["incidents"][:6]:
@@ -358,16 +364,24 @@ def build(versions: list[str], root: Path = PAPER_DIR, run_id: str | None = None
     for v in versions:
         all_skips += _ledger_summary(v, root).get("skips", [])
     if all_skips:
-        fwd.lines += ["**Skipped cycles.** These months are part of the record. No "
-                      "return is attributed to them and none has been backfilled.",
-                      "",
-                      "| Cycle | Reason |", "|---|---|"]
+        fwd.lines += [
+            "**Skipped cycles.** These months stay in the record. A skip explains why "
+            "nothing traded; it does not excuse the month from valuation. A month with "
+            "holdings carries its real return, marked at the month-end close, because a "
+            "book that fell with no trades still fell. `N/A` means there was no "
+            "portfolio to value, not that the month returned zero. Nothing is "
+            "backfilled either way.",
+            "",
+            "| Cycle | Reason | Return |", "|---|---|---|"]
         seen = set()
-        for cyc, reason in all_skips:
+        for cyc, reason, valued in all_skips:
             if cyc in seen:
                 continue
             seen.add(cyc)
-            fwd.lines.append(f"| {cyc} | {reason} |")
+            fwd.lines.append(
+                f"| {cyc} | {reason} | "
+                + ("marked to market; see the equity path below |" if valued
+                   else "N/A - no portfolio had started |"))
         fwd.lines.append("")
     statuses = []
     for v in versions:

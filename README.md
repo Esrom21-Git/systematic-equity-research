@@ -11,7 +11,7 @@ Research only. Not investment advice. No real money before a forward paper-tradi
 ```bash
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -e ".[data,dev]"
-pytest                                   # 241 tests, incl. lookahead checks on every signal
+pytest                                   # 244 tests, incl. lookahead checks on every signal
 qm research --demo                       # full pipeline offline on synthetic data
 qm research                              # real data: point-in-time S&P 500, 10 years
 qm research --max-price 100              # restrict picks to stocks under $100

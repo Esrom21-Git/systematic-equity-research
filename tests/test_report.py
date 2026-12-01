@@ -237,31 +237,122 @@ def test_a_failed_live_run_is_not_reported_as_verified(tmp_path):
 # -- skipped cycles stay in the record ----------------------------------------
 
 
-def test_a_skipped_cycle_appears_with_no_return_backfilled(paper_root):
+def test_an_unvalued_skip_reports_na_not_zero(paper_root):
+    """No portfolio means N/A. It does not mean the month returned zero."""
     led = Ledger("demo-v1", root=paper_root)
     led.append("skip", {"reason": "skipped: broker acceptance incomplete",
-                        "traded": False, "return_backfilled": False,
+                        "traded": False, "valued": False,
                         "include_in_reporting": True}, cycle="2026-12")
-    led.append("snapshot", {"cash": 1.0, "equity": 100_000.0}, cycle="2026-11")
     text = rp.build(["demo-v1"], root=paper_root, run_id="r1")
     forward = text.split("## 4. Forward performance")[1]
-    assert "| 2026-12 | skipped: broker acceptance incomplete |" in forward
-    assert "none has been backfilled" in forward
-    assert "no observations yet" in forward
+    assert "skipped: broker acceptance incomplete" in forward
+    assert "N/A - no portfolio had started" in forward
+    assert "not that the month returned zero" in forward
+
+
+def test_a_skip_with_holdings_still_carries_its_return(paper_root):
+    """A book that fell with no trades still fell.
+
+    The skip explains why nothing traded; the valuation says what happened. Omitting
+    it would understate drawdowns and flatter the record.
+    """
+    led = Ledger("demo-v1", root=paper_root)
+    led.append("fill", {"ticker": "AAA", "side": "buy", "qty": 100.0, "price": 1000.0},
+               cycle="2026-11")
+    led.append("snapshot", {"cash": 0.0, "equity": 100_000.0}, cycle="2026-11")
+    led.append("snapshot", {"cash": 0.0, "equity": 97_000.0, "valuation_only": True},
+               cycle="2026-12")
+    led.append("skip", {"reason": "acceptance incomplete", "traded": False,
+                        "valued": True}, cycle="2026-12")
+    text = rp.build(["demo-v1"], root=paper_root, run_id="r1")
+    forward = text.split("## 4. Forward performance")[1]
+    assert "marked to market" in forward
+    assert "-3.00%" in forward, "the month returned -3% even though nothing traded"
+    status, _ = rp.forward_performance("demo-v1", root=paper_root)
+    assert status == "1 monthly observation(s)"
 
 
 def test_a_skip_does_not_create_an_equity_mark(paper_root):
     """A skipped month must not become a flat return."""
     led = Ledger("demo-v1", root=paper_root)
     led.append("snapshot", {"cash": 1.0, "equity": 100_000.0}, cycle="2026-11")
-    led.append("skip", {"reason": "acceptance incomplete"}, cycle="2026-12")
+    led.append("skip", {"reason": "acceptance incomplete", "valued": False},
+               cycle="2026-12")
     status, _ = rp.forward_performance("demo-v1", root=paper_root)
-    assert status == "no observations yet", "a skip is not a second mark"
+    assert status == "no observations yet", (
+        "a skip with no holdings is not a mark; only a valuation is")
 
 
 def test_skips_are_listed_in_the_simulator_section_too(paper_root):
     led = Ledger("demo-v1", root=paper_root)
-    led.append("skip", {"reason": "acceptance incomplete"}, cycle="2026-12")
+    led.append("skip", {"reason": "acceptance incomplete", "valued": False},
+               cycle="2026-12")
     text = rp.build(["demo-v1"], root=paper_root, run_id="r1")
     sim = text.split("## 2. Simulator results")[1].split("## 3.")[0]
     assert "2026-12 skipped" in sim
+    assert "no portfolio, so no valuation" in sim
+
+
+# -- a held book must not be skipped without a valuation -----------------------
+
+
+def test_skip_refuses_when_a_held_book_cannot_be_valued(tmp_path, monkeypatch):
+    """Recording an unvalued skip on a live book would hide that month's return."""
+    import argparse
+
+    import pandas as pd
+
+    from qm import cli
+    from qm import cycle as cy
+
+    monkeypatch.chdir(tmp_path)
+    for strategy in sorted(cy.STRATEGIES):
+        led = Ledger(cy.version_for(strategy))
+        led.open_ledger(100_000.0, {"strategy": strategy})
+        led.append("fill", {"ticker": "AAA", "side": "buy", "qty": 1.0,
+                            "price": 100.0}, cycle="2027-05")
+
+    # Prices that stop before the month we are asked to skip.
+    idx = pd.bdate_range("2027-05-03", "2027-05-28")
+    monkeypatch.setattr(cli, "_load",
+                        lambda *a, **k: (None, pd.DataFrame({"AAA": 1.0}, index=idx),
+                                         None))
+    args = argparse.Namespace(cycle="2027-06", reason="test", demo=False, years=10,
+                              no_pit=False)
+    with pytest.raises(SystemExit, match="cannot value"):
+        cli.cmd_skip(args)
+
+
+def test_skip_values_a_held_book_when_the_bar_exists(tmp_path, monkeypatch):
+    import argparse
+
+    import pandas as pd
+
+    from qm import cli
+    from qm import cycle as cy
+    from qm import market_calendar as mcal
+
+    monkeypatch.chdir(tmp_path)
+    for strategy in sorted(cy.STRATEGIES):
+        led = Ledger(cy.version_for(strategy))
+        led.open_ledger(100_000.0, {"strategy": strategy})
+        led.append("fill", {"ticker": "AAA", "side": "buy", "qty": 100.0,
+                            "price": 1000.0}, cycle="2027-05")
+
+    session = mcal.month_end_session(pd.Timestamp("2027-06-15"))
+    idx = pd.DatetimeIndex([session])
+    monkeypatch.setattr(cli, "_load",
+                        lambda *a, **k: (None, pd.DataFrame({"AAA": [970.0]}, index=idx),
+                                         None))
+    args = argparse.Namespace(cycle="2027-06", reason="acceptance incomplete",
+                              demo=False, years=10, no_pit=False)
+    cli.cmd_skip(args)
+
+    led = Ledger(cy.version_for("blend"))
+    snap = [s for s in led.read("snapshot") if s.get("valuation_only")]
+    assert len(snap) == 1
+    # 100 shares at 970 against a 100,000 basis: the month lost 3% with no trades.
+    assert snap[0]["equity"] == pytest.approx(97_000.0)
+    skip = led.read("skip")[0]
+    assert skip["valued"] is True
+    assert "real return" in skip["valuation_note"]

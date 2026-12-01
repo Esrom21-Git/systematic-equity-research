@@ -37,8 +37,15 @@ The formal record begins at the first cycle that passes `qm.market_calendar.timi
 **2026-12 is recorded as skipped: broker acceptance incomplete.** The December 1 window
 offered only five minutes of regular session before it opened (open 14:30 UTC, window
 14:35–14:45 UTC), which is not enough room to complete acceptance without rushing it.
-The month stays in the monthly report and **no return is backfilled** for it; a skipped
-month is part of the forward record, not a gap to paper over.
+The month stays in the monthly report. **Its return is `N/A` because the formal
+portfolio had not started** — not because the month returned zero.
+
+That distinction matters once the book holds stocks. A skip explains why nothing
+traded; it does not excuse the month from valuation. A book that fell from 100,000 to
+97,000 with no trades and no cash flows **returned −3% that month**, and `qm skip`
+records a month-end mark so that return appears. If the book holds positions and the
+month's final bar is missing, `qm skip` refuses rather than recording an unvalued skip,
+because that would hide a real return and understate drawdowns.
 
 The next eligible window is derived from the calendar, not assumed: December's final
 session is **Thursday 2026-12-31** (closing 21:00 UTC), 2027-01-01 is not a session, so
