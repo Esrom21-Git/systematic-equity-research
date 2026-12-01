@@ -116,3 +116,52 @@ def test_ledger_qualification_and_integrity_are_surfaced(paper_root):
 def test_missing_ledger_is_reported_not_skipped(paper_root):
     text = rp.build(["demo-v1", "absent-v9"], root=paper_root)
     assert "`absent-v9`: no ledger." in text
+
+
+# -- reproducibility -----------------------------------------------------------
+
+
+def test_provenance_records_what_is_needed_to_regenerate(paper_root):
+    text = rp.build(["demo-v1"], root=paper_root, run_id="2026-12-01_v1")
+    prov = text.split("## 0. Provenance")[1].split("## 1.")[0]
+    assert "2026-12-01_v1" in prov
+    assert "Code commit" in prov
+    assert "config hash" in prov, "the frozen rules must be identified by hash"
+    assert "`demo-v1` records" in prov
+
+
+def test_provenance_names_the_evaluation_data_fingerprint(paper_root, tmp_path,
+                                                          monkeypatch):
+    run = tmp_path / "fake_evaluate"
+    run.mkdir()
+    (run / "run.json").write_text(json.dumps({
+        "git": "cafed00d",
+        "data": {"tickers": 606, "first_date": "2015-11-30",
+                 "last_date": "2026-11-27", "checksum": 122195.7071},
+    }), encoding="utf-8")
+    monkeypatch.setattr(rp, "latest_run", lambda *a, **k: {
+        "path": str(run), "git": "cafed00d",
+        "data": {"tickers": 606, "first_date": "2015-11-30",
+                 "last_date": "2026-11-27", "checksum": 122195.7071}})
+    text = rp.build(["demo-v1"], root=paper_root, run_id="r1")
+    assert "606 tickers" in text
+    assert "122195.7071" in text
+    assert "cafed00d" in text
+
+
+def test_a_correction_names_what_it_supersedes_and_why(paper_root):
+    text = rp.build(["demo-v1"], root=paper_root, run_id="2026-12-01_v2",
+                    supersedes="2026-12-01_v1_report.md",
+                    supersedes_reason="the historical table was read from a stale run.")
+    assert "**Correction.**" in text
+    assert "supersedes `2026-12-01_v1_report.md`" in text
+    assert "stale run" in text
+    assert "kept unchanged" in text
+    prov = text.split("## 0. Provenance")[1].split("## 1.")[0]
+    assert "Supersedes" in prov and "Reason for correction" in prov
+
+
+def test_provenance_says_so_when_there_is_no_evaluation_run(paper_root, monkeypatch):
+    monkeypatch.setattr(rp, "latest_run", lambda *a, **k: None)
+    text = rp.build(["demo-v1"], root=paper_root, run_id="r1")
+    assert "| Evaluation run | none found |" in text

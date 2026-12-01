@@ -48,6 +48,8 @@ KINDS = (
     "integrity",     # LOCAL integrity record: selection hash + clocks. Not
                      # independent evidence; see the note in qm/cycle.py.
     "qualification", # a note on what earlier entries do and do not establish
+    "explanation",   # an operator account of a known ledger/venue difference,
+                     # which is what makes that difference "explained"
     "order",         # intent submitted to the broker
     "fill",          # broker-reported execution
     "cash",          # deposits, withdrawals, fees not attached to a fill

@@ -574,3 +574,139 @@ def test_missed_window_still_recovers_an_interrupted_submission(cycle_inputs, tm
     assert any("recovered" in i for i in r2.incidents)
     assert victim in led.positions().index
     assert r2.orders == 0, "recovery must not become a late rebalance"
+
+
+# -- balance guard and affordability (blocking, not merely logged) --------------
+
+
+def test_balance_mismatch_blocks_new_orders(cycle_inputs, tmp_path):
+    """An unexplained ledger/venue difference must stop the cycle.
+
+    Trading through it means acting on a book we cannot account for: either the
+    venue holds something we never recorded, or we recorded something it never
+    executed. Both are reasons to stop rather than to size around.
+    """
+    panel, px, asof, after_close = cycle_inputs
+    prices = px.loc[asof].dropna()
+    # The venue reports far more equity than our freshly opened ledger holds.
+    broker = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"] * 3)
+    r = cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path,
+                     now=after_close)
+    assert r.orders == 0 and r.fills == 0
+    assert any("no explanation record" in i for i in r.incidents)
+    led = Ledger("equal_weight-v1", root=tmp_path)
+    assert led.read("order") == [], "nothing may be submitted while unexplained"
+    aborts = [i for i in led.read("incident") if i["severity"] == "abort"]
+    assert aborts, "the block must be recorded as an abort"
+
+
+def test_an_explanation_record_permits_proceeding(cycle_inputs, tmp_path):
+    """Explained differences are a deliberate human act, recorded in the ledger."""
+    panel, px, asof, after_close = cycle_inputs
+    prices = px.loc[asof].dropna()
+    broker = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"] * 3)
+    led = Ledger("equal_weight-v1", root=tmp_path)
+    led.open_ledger(cy.PAPER_RULES["starting_cash"],
+                    cy.PAPER_RULES | {"strategy": "equal_weight"})
+    led.append("explanation", {"reason": "funded the paper account by hand"},
+               cycle=cy.cycle_id(asof))
+    r = cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path,
+                     now=after_close)
+    assert r.orders > 0, "an explained difference should not block"
+    assert any("proceeding on 1 explanation" in i for i in r.incidents)
+
+
+def test_unaffordable_buys_are_blocked_not_trimmed(cycle_inputs, tmp_path):
+    """Affordability is checked against the venue, which reserves for open orders."""
+    panel, px, asof, after_close = cycle_inputs
+    prices = px.loc[asof].dropna()
+    start = cy.PAPER_RULES["starting_cash"]
+    broker = bk.SimBroker(prices=prices, cash=start)
+    # An open buy order at the venue reserves nearly all the buying power.
+    broker._open.append({"client_order_id": "x", "ticker": "ZZZ", "side": "buy",
+                         "qty": 1.0, "notional": start * 0.99, "status": "new"})
+    assert broker.account()["buying_power"] == pytest.approx(start * 0.01)
+    r = cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path,
+                     now=after_close)
+    assert r.orders == 0 and r.fills == 0
+    assert any("is available at the venue" in i for i in r.incidents)
+    assert Ledger("equal_weight-v1", root=tmp_path).read("order") == []
+
+
+def test_open_buy_orders_reserve_buying_power():
+    b = bk.SimBroker(prices=pd.Series({"AAA": 10.0}), cash=1000.0)
+    assert b.account()["buying_power"] == 1000.0
+    b._open.append({"side": "buy", "notional": 400.0})
+    assert b.account()["buying_power"] == 600.0
+    b._open.append({"side": "sell", "notional": 900.0})
+    assert b.account()["buying_power"] == 600.0, "sells do not reserve buying power"
+
+
+# -- acceptance checks ---------------------------------------------------------
+
+
+def test_read_only_check_reports_without_submitting():
+    from qm import acceptance as acc
+    b = bk.SimBroker(prices=pd.Series({"SPY": 500.0}), cash=50_000.0)
+    r = acc.read_only_check(b)
+    assert r.passed
+    assert any("cash: 50,000.00" in f for f in r.findings)
+    assert any("open orders: 0" in f for f in r.findings)
+    assert b.positions().empty, "a read-only check must not trade"
+
+
+def test_read_only_check_fails_on_a_blocked_account():
+    from qm import acceptance as acc
+
+    class Blocked(bk.SimBroker):
+        def account(self):
+            return super().account() | {"status": "ACCOUNT_CLOSED",
+                                        "trading_blocked": True}
+
+    r = acc.read_only_check(Blocked(prices=pd.Series({"SPY": 1.0})))
+    assert not r.passed
+    assert any("blocked" in f for f in r.findings)
+
+
+def test_integration_test_submits_looks_up_and_reconciles(tmp_path):
+    from qm import acceptance as acc
+    b = bk.SimBroker(prices=pd.Series({"SPY": 500.0}), cash=50_000.0)
+    r = acc.integration_test(b, ticker="SPY", qty=1.0, root=tmp_path,
+                             poll_attempts=1, poll_seconds=0)
+    assert r.passed, r.findings
+    assert any("retrieved by client_order_id" in f for f in r.findings)
+    assert any("position reconciles" in f for f in r.findings)
+    led = Ledger(acc.INTEGRATION_VERSION, root=tmp_path)
+    assert led.verify() == []
+    assert led.positions().to_dict() == {"SPY": 1.0}
+
+
+def test_integration_test_fails_when_lookup_returns_nothing(tmp_path):
+    """Recovery depends on lookup by client_order_id, so this must be a hard fail."""
+    from qm import acceptance as acc
+
+    class NoLookup(bk.SimBroker):
+        def lookup_orders(self, client_order_ids):
+            return {}
+
+    b = NoLookup(prices=pd.Series({"SPY": 500.0}), cash=50_000.0)
+    r = acc.integration_test(b, ticker="SPY", qty=1.0, root=tmp_path,
+                             poll_attempts=1, poll_seconds=0)
+    assert not r.passed
+    assert any("recovery cannot work" in f for f in r.findings)
+
+
+def test_integration_test_refuses_an_untradable_probe(tmp_path):
+    from qm import acceptance as acc
+    b = bk.SimBroker(prices=pd.Series({"SPY": 500.0}), not_tradable=("SPY",))
+    r = acc.integration_test(b, ticker="SPY", root=tmp_path, poll_attempts=1,
+                             poll_seconds=0)
+    assert not r.passed and any("not tradable" in f for f in r.findings)
+
+
+def test_unverified_list_is_explicit_before_anything_runs():
+    from qm import acceptance as acc
+    gaps = acc.unverified_after(None, None)
+    assert any("read-only connection" in g for g in gaps)
+    assert any("client_order_id" in g for g in gaps)
+    assert any("reconciliation against the venue" in g for g in gaps)

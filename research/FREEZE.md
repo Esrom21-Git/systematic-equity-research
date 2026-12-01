@@ -1,8 +1,17 @@
 # Frozen specification for the first real-data evaluation
 
 This file fixes the windows, strategies, eligibility rules and cost assumptions
-**before** any real-data performance is examined. It is committed first so that the
-commit history, not a later claim, is the evidence of what was decided in advance.
+**before** any real-data performance is examined, and is committed before the
+evaluation runs.
+
+A note on what that commit does and does not prove. Git is **version history, not
+timestamp evidence**: a commit's author and committer dates can both be set by
+whoever makes it (`git commit --date`, `GIT_COMMITTER_DATE`), so the ordering here is
+a local record under our own control, not independent attestation. It is useful
+because it makes a later edit visible, not because it proves when anything happened.
+Independent evidence would need an external receipt over the file's hash; none
+exists. The same limitation applies to the integrity records in the paper ledgers,
+which are labelled `evidence_class: "local"` for this reason.
 
 It supersedes the thresholds in [PREREGISTRATION.md](PREREGISTRATION.md) for this
 evaluation. That file described a single definitive run; the data audit showed the data

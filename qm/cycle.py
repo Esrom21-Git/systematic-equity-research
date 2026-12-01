@@ -64,6 +64,11 @@ PAPER_RULES: dict[str, Any] = {
     # overdraw cash. Targeting 100% left every book about $50 short.
     "cash_buffer": 0.005,
     "min_names": 20,
+    # A ledger/venue balance difference above this blocks new orders.
+    "balance_tolerance": 0.01,
+    # Required headroom between intended buy notional and available
+    # buying power, after what open orders already reserve.
+    "affordability_margin": 0.002,
 }
 STRATEGIES = {"mom_12_1": "mom_12_1", "blend": "blend", "equal_weight": None}
 VERSION_SUFFIX = "v1"
@@ -422,11 +427,31 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
                    cycle=cycle)
     if venue_equity is not None and equity > 0:
         drift = abs(venue_equity - equity) / equity
-        if drift > 0.01:
+        if drift > PAPER_RULES["balance_tolerance"]:
+            # An unexplained balance difference BLOCKS the cycle. Trading through it
+            # would mean acting on a book we cannot account for: either the venue
+            # holds something we did not record, or we recorded something it never
+            # executed, and both are reasons to stop rather than to size around.
+            # It becomes "explained" only when an operator appends an `explanation`
+            # record covering this cycle, which is a deliberate human act.
+            excused = [e for e in led.read("explanation") if e.get("cycle") == cycle]
             msg = (f"venue equity {venue_equity:,.2f} differs from our ledger "
-                   f"{equity:,.2f} by {drift:.1%}; sizing uses the ledger")
+                   f"{equity:,.2f} by {drift:.1%}, over the "
+                   f"{PAPER_RULES['balance_tolerance']:.0%} tolerance")
+            if not excused:
+                msg += "; no explanation record for this cycle, so no orders"
+                incidents.append(msg)
+                led.append("incident", {"severity": "abort", "problem": msg,
+                                        "venue_equity": venue_equity,
+                                        "ledger_equity": equity,
+                                        "drift": drift}, cycle=cycle)
+                log.error("cycle %s blocked for %s: %s", cycle, strategy, msg)
+                return CycleResult(strategy, cycle, len(targets), 0, 0, incidents,
+                                   led.snapshot(prices), {})
+            msg += f"; proceeding on {len(excused)} explanation record(s)"
             incidents.append(msg)
             led.append("incident", {"severity": "alert", "problem": msg,
+                                    "explanations": [e.get("reason") for e in excused],
                                     "venue_equity": venue_equity,
                                     "ledger_equity": equity}, cycle=cycle)
     # Fractional support is per-asset at Alpaca, so ask before assuming. A name the
@@ -468,6 +493,39 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
     orders, notes = plan_orders(targets, prices, investable, held, version, cycle,
                                 led.submitted_order_ids(), whole_only=set(whole_only))
     incidents += notes
+
+    # Intended allocations come from the ledger; affordability is checked against
+    # the venue. Alpaca reserves buying power for open buy orders, so gross cash is
+    # the wrong number to compare with.
+    buy_notional = sum(o.qty * float(prices.get(o.ticker, 0.0))
+                       for o in orders if o.side == "buy")
+    if buy_notional > 0:
+        try:
+            acct = broker.account()
+            reserved = sum(float(o.get("notional") or 0.0)
+                           for o in broker.open_orders()
+                           if str(o.get("side", "")).lower() == "buy")
+        except Exception as exc:  # noqa: BLE001
+            acct, reserved = {}, 0.0
+            led.append("incident", {"severity": "warn",
+                                    "problem": f"could not check affordability: {exc}"},
+                       cycle=cycle)
+        available = acct.get("buying_power")
+        if available is None:
+            available = float(acct.get("cash", 0.0)) - reserved
+        needed = buy_notional * (1.0 + PAPER_RULES["affordability_margin"])
+        if acct and needed > float(available):
+            msg = (f"intended buys total {buy_notional:,.2f} but only "
+                   f"{float(available):,.2f} is available at the venue "
+                   f"({reserved:,.2f} reserved by open orders); no orders submitted")
+            incidents.append(msg)
+            led.append("incident", {"severity": "abort", "problem": msg,
+                                    "buy_notional": buy_notional,
+                                    "available": float(available),
+                                    "reserved_for_open_orders": reserved}, cycle=cycle)
+            log.error("cycle %s blocked for %s: %s", cycle, strategy, msg)
+            return CycleResult(strategy, cycle, len(targets), 0, 0, incidents,
+                               led.snapshot(prices), {})
 
     for o in orders:
         led.append("order", {"ticker": o.ticker, "side": o.side, "qty": o.qty,

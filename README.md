@@ -11,7 +11,7 @@ Research only. Not investment advice. No real money before a forward paper-tradi
 ```bash
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -e ".[data,dev]"
-pytest                                   # 206 tests, incl. lookahead checks on every signal
+pytest                                   # 220 tests, incl. lookahead checks on every signal
 qm research --demo                       # full pipeline offline on synthetic data
 qm research                              # real data: point-in-time S&P 500, 10 years
 qm research --max-price 100              # restrict picks to stocks under $100
@@ -94,6 +94,8 @@ with `--allow-contaminated`. That restriction is the reason our own model exists
 qm audit                                 # what the data is, before measuring anything
 qm evaluate                              # the frozen exploratory evaluation
 qm paper --broker sim                    # one paper cycle, no credentials needed
+qm broker-check                          # acceptance 1: read-only, submits nothing
+qm broker-test --yes                     # acceptance 2: ONE small order, reconciled
 qm report                                # the monthly report
 ```
 

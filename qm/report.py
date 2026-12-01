@@ -27,6 +27,7 @@ from pathlib import Path
 import pandas as pd
 
 from .ledger import PAPER_DIR, Ledger
+from .runs import git_commit
 
 log = logging.getLogger(__name__)
 
@@ -131,9 +132,64 @@ def _excess_table(run_dir: Path) -> list[str]:
     return rows
 
 
-def build(versions: list[str], root: Path = PAPER_DIR) -> str:
+def provenance(run_id: str, versions: list[str], root: Path = PAPER_DIR,
+               supersedes: str | None = None,
+               supersedes_reason: str | None = None) -> list[str]:
+    """Everything needed to regenerate this report, recorded in the report itself.
+
+    A report that cannot be tied back to the exact code, configuration and data it
+    came from is an assertion rather than a result. Note that the commit hash below
+    identifies a version, not a time: git dates are author-suppliable, so this is
+    provenance, not attestation.
+    """
+    run = latest_run("evaluate")
+    lines = [
+        "| Field | Value |", "|---|---|",
+        f"| Report run id | `{run_id}` |",
+        f"| Code commit | `{git_commit() or 'not a git checkout'}` |",
+        f"| Ledgers | {', '.join(f'`{v}`' for v in versions)} |",
+    ]
+    for v in versions:
+        led = Ledger(v, root=root)
+        records = led.read()
+        opened = next((r for r in records if r["kind"] == "open"), None)
+        lines.append(
+            f"| `{v}` config hash | "
+            f"`{(opened or {}).get('rules_hash', 'no ledger')}` |")
+        lines.append(f"| `{v}` records | {len(records)} |")
+    if run:
+        data = run.get("data", {})
+        lines += [
+            f"| Evaluation run | `{Path(run['path']).name}` |",
+            f"| Evaluation commit | `{run.get('git', 'unknown')}` |",
+            f"| Data fingerprint | {data.get('tickers', '?')} tickers, "
+            f"{data.get('first_date', '?')} to {data.get('last_date', '?')}, "
+            f"checksum `{data.get('checksum', '?')}` |",
+        ]
+    else:
+        lines.append("| Evaluation run | none found |")
+    if supersedes:
+        lines.append(f"| Supersedes | `{supersedes}` |")
+        lines.append(f"| Reason for correction | {supersedes_reason} |")
+    return lines
+
+
+def build(versions: list[str], root: Path = PAPER_DIR, run_id: str | None = None,
+          supersedes: str | None = None,
+          supersedes_reason: str | None = None) -> str:
     stamp = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M UTC")
+    run_id = run_id or pd.Timestamp.now(tz="UTC").strftime("%Y%m%dT%H%M%SZ")
     parts = [f"# Monthly report{NL}{NL}Generated {stamp}.", ""]
+    if supersedes:
+        parts.append(
+            f"> **Correction.** This report supersedes `{supersedes}`. "
+            f"Reason: {supersedes_reason} The superseded report is kept unchanged.")
+        parts.append("")
+    parts.append("## 0. Provenance")
+    parts.append("")
+    parts.append(NL.join(provenance(run_id, versions, root, supersedes,
+                                    supersedes_reason)))
+    parts.append("")
     parts.append(
         "Four kinds of evidence are kept separate below. They are not "
         "interchangeable, and only the historical section has enough observations "

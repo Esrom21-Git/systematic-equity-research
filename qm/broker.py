@@ -119,6 +119,7 @@ class Broker(Protocol):
     def clock(self) -> pd.Timestamp: ...
     def asset_status(self, tickers: list[str]) -> dict[str, AssetStatus]: ...
     def lookup_orders(self, client_order_ids: list[str]) -> dict[str, dict]: ...
+    def open_orders(self) -> list[dict]: ...
 
 
 @dataclass
@@ -145,6 +146,8 @@ class SimBroker:
     _qty: dict[str, float] = field(default_factory=dict)
     _seen: set[str] = field(default_factory=set)
     _accepted: dict[str, dict] = field(default_factory=dict)
+    # Orders accepted but not yet filled, which hold buying power.
+    _open: list[dict] = field(default_factory=list)
 
     def describe(self) -> str:
         return (f"SimBroker (no network), {len(self.prices)} marks, "
@@ -153,7 +156,16 @@ class SimBroker:
     def account(self) -> dict[str, float]:
         pos = self.positions()
         mv = float((pos * self.prices.reindex(pos.index)).dropna().sum()) if len(pos) else 0.0
-        return {"cash": self.cash, "market_value": mv, "equity": self.cash + mv}
+        reserved = sum(o["notional"] for o in self._open if o["side"] == "buy")
+        return {"cash": self.cash, "market_value": mv, "equity": self.cash + mv,
+                # Alpaca reserves buying power against open buy orders, so the
+                # simulator does too: affordability must be checked against what is
+                # actually available, not against gross cash.
+                "buying_power": max(0.0, self.cash - reserved),
+                "reserved_for_open_orders": reserved}
+
+    def open_orders(self) -> list[dict]:
+        return list(self._open)
 
     def positions(self) -> pd.Series:
         held = {k: v for k, v in self._qty.items() if abs(v) > 1e-9}
@@ -232,7 +244,37 @@ class AlpacaPaper:
     def account(self) -> dict[str, float]:
         a = self._client.get_account()
         return {"cash": float(a.cash), "market_value": float(a.long_market_value or 0),
-                "equity": float(a.equity)}
+                "equity": float(a.equity),
+                "buying_power": float(getattr(a, "buying_power", a.cash) or 0),
+                "status": str(getattr(a.status, "value", a.status)),
+                "pattern_day_trader": bool(getattr(a, "pattern_day_trader", False)),
+                "trading_blocked": bool(getattr(a, "trading_blocked", False)),
+                "account_blocked": bool(getattr(a, "account_blocked", False))}
+
+    def open_orders(self) -> list[dict]:
+        """Orders the venue still holds. These reserve buying power at Alpaca."""
+        from alpaca.trading.enums import QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest
+
+        try:
+            orders = self._client.get_orders(
+                GetOrdersRequest(status=QueryOrderStatus.OPEN))
+        except Exception as exc:  # noqa: BLE001
+            log.error("could not list open orders: %s", exc)
+            raise
+        out = []
+        for o in orders:
+            qty = float(getattr(o, "qty", 0) or 0)
+            price = float(getattr(o, "limit_price", 0) or 0)
+            out.append({
+                "client_order_id": getattr(o, "client_order_id", None),
+                "ticker": o.symbol,
+                "side": str(getattr(o.side, "value", o.side)),
+                "qty": qty,
+                "notional": float(getattr(o, "notional", 0) or 0) or qty * price,
+                "status": str(getattr(o.status, "value", o.status)),
+            })
+        return out
 
     def positions(self) -> pd.Series:
         rows = {p.symbol: float(p.qty) for p in self._client.get_all_positions()}

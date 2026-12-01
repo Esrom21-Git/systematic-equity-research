@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from . import acceptance as acc
 from . import audit as au
 from . import backtest as bt
 from . import broker as bk
@@ -381,17 +382,94 @@ def cmd_paper(a: argparse.Namespace) -> None:
     print("Our ledger is the system of record; the broker is reconciled against it.")
 
 
+def _require_alpaca() -> object:
+    loaded = bk.load_env()
+    if loaded:
+        print(f"loaded {len(loaded)} variables from .env")
+    ok, why = bk.credentials_present()
+    print(f"Alpaca paper credentials: {why}")
+    if not ok:
+        raise SystemExit(
+            "No usable paper credentials. Copy .env.example to .env and fill in "
+            "APCA_API_KEY_ID and APCA_API_SECRET_KEY, then retry. Paper keys only; "
+            "never commit them and never paste a secret into a chat.")
+    return bk.get_broker("alpaca")
+
+
+def _show(result: object, title: str) -> None:
+    print()
+    print(f"== {title}: {'PASS' if result.passed else 'FAIL'} ==")
+    for f in result.findings:
+        print(f"  {f}")
+    if result.unverified:
+        print("  still unverified:")
+        for u in result.unverified:
+            print(f"    - {u}")
+
+
+def cmd_broker_check(a: argparse.Namespace) -> None:
+    """Acceptance step 1: read-only. Confirms the account; submits nothing."""
+    broker = _require_alpaca()
+    print(broker.describe())
+    r = acc.read_only_check(broker)
+    _show(r, "read-only check")
+    if not r.passed:
+        raise SystemExit(2)
+    print()
+    print("Nothing was submitted. Next: qm broker-test (submits ONE small order).")
+
+
+def cmd_broker_test(a: argparse.Namespace) -> None:
+    """Acceptance step 2: one small order, retrieved by id, then reconciled."""
+    broker = _require_alpaca()
+    print(broker.describe())
+    read = acc.read_only_check(broker)
+    _show(read, "read-only check")
+    if not read.passed:
+        raise SystemExit("read-only checks must pass before submitting anything")
+    if not a.yes:
+        raise SystemExit(
+            f"This submits a real paper order: buy {a.qty:g} {a.ticker}. "
+            f"Re-run with --yes to proceed. It writes to paper/integration/, "
+            f"never to a strategy ledger.")
+    r = acc.integration_test(broker, ticker=a.ticker, qty=a.qty)
+    _show(r, "integration test")
+    print()
+    print(f"Ledger: {acc.INTEGRATION_ROOT / acc.INTEGRATION_VERSION / 'ledger.jsonl'}")
+    print("Next: qm report, then a formal rebalance only once the data gate and")
+    print("execution window also pass.")
+    if not r.passed:
+        raise SystemExit(2)
+
+
 def cmd_report(a: argparse.Namespace) -> None:
     """Generate the monthly report, keeping the four kinds of evidence apart."""
     versions = [cy.version_for(s) for s in sorted(cy.STRATEGIES)]
-    text = rp.build(versions)
     out = Path("research") / "reports"
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"{pd.Timestamp.now(tz='UTC'):%Y-%m-%d}_report.md"
+    day = f"{pd.Timestamp.now(tz='UTC'):%Y-%m-%d}"
+    existing = sorted(out.glob(f"{day}_v*_report.md"))
+
+    # A correction never overwrites: it is a new version that names what it
+    # supersedes and why. Regenerating without a reason is refused, so a report
+    # cannot be quietly replaced.
+    if existing and not a.supersedes_reason:
+        raise SystemExit(
+            f"{len(existing)} report(s) already exist for {day} "
+            f"(latest {existing[-1].name}). A corrected report must say why: rerun "
+            f"with --supersedes-reason \"...\". The existing file is kept.")
+    version = len(existing) + 1
+    path = out / f"{day}_v{version}_report.md"
+    run_id = f"{day}_v{version}"
+    text = rp.build(versions, run_id=run_id,
+                    supersedes=existing[-1].name if existing else None,
+                    supersedes_reason=a.supersedes_reason)
     path.write_text(text, encoding="utf-8")
     print(text)
     print()
     print(f"Written to {path}")
+    if existing:
+        print(f"Supersedes {existing[-1].name}, which is unchanged.")
 
 
 def cmd_factor_lab(a: argparse.Namespace) -> None:
@@ -495,7 +573,22 @@ def main(argv: list[str] | None = None) -> None:
                     help="sim needs no credentials and no network (default)")
     pp.set_defaults(func=cmd_paper)
 
+    bc = sub.add_parser("broker-check",
+                        help="acceptance step 1: read-only account verification")
+    bc.set_defaults(func=cmd_broker_check)
+
+    bt = sub.add_parser("broker-test",
+                        help="acceptance step 2: submit ONE small paper order and reconcile")
+    bt.add_argument("--ticker", default=acc.DEFAULT_PROBE)
+    bt.add_argument("--qty", type=float, default=acc.DEFAULT_QTY)
+    bt.add_argument("--yes", action="store_true",
+                    help="required: confirms a real paper order will be submitted")
+    bt.set_defaults(func=cmd_broker_test)
+
     rr = sub.add_parser("report", help="generate the monthly report")
+    rr.add_argument("--supersedes-reason",
+                    help="required to issue a corrected report for a day that "
+                         "already has one; the earlier report is kept unchanged")
     rr.set_defaults(func=cmd_report)
 
     f = sub.add_parser("factor-lab", help="test candidate factors with multiple-testing control")
