@@ -120,6 +120,7 @@ class Broker(Protocol):
     def asset_status(self, tickers: list[str]) -> dict[str, AssetStatus]: ...
     def lookup_orders(self, client_order_ids: list[str]) -> dict[str, dict]: ...
     def open_orders(self) -> list[dict]: ...
+    def market_status(self) -> dict: ...
 
 
 @dataclass
@@ -143,6 +144,7 @@ class SimBroker:
     # order exists at the broker but no fill is returned to the caller.
     drop_after_accept: tuple[str, ...] = ()
     now: pd.Timestamp | None = None
+    market_open: bool = True
     _qty: dict[str, float] = field(default_factory=dict)
     _seen: set[str] = field(default_factory=set)
     _accepted: dict[str, dict] = field(default_factory=dict)
@@ -157,11 +159,14 @@ class SimBroker:
         pos = self.positions()
         mv = float((pos * self.prices.reindex(pos.index)).dropna().sum()) if len(pos) else 0.0
         reserved = sum(o["notional"] for o in self._open if o["side"] == "buy")
+        # `buying_power` is reported ALREADY NET of open buy orders, which is what
+        # Alpaca does. A caller must therefore not subtract `reserved` from it again.
+        # `reserved_for_open_orders` is informational only, for the incident record.
+        available = max(0.0, self.cash - reserved)
         return {"cash": self.cash, "market_value": mv, "equity": self.cash + mv,
-                # Alpaca reserves buying power against open buy orders, so the
-                # simulator does too: affordability must be checked against what is
-                # actually available, not against gross cash.
-                "buying_power": max(0.0, self.cash - reserved),
+                "buying_power": available,
+                "non_marginable_buying_power": available,
+                "multiplier": 1.0,
                 "reserved_for_open_orders": reserved}
 
     def open_orders(self) -> list[dict]:
@@ -175,6 +180,15 @@ class SimBroker:
         if self.now is not None:
             return pd.Timestamp(self.now)
         return pd.Timestamp.now(tz="UTC")
+
+    def market_status(self) -> dict:
+        """The simulator fills immediately, so it is always "open" by construction.
+
+        Stated explicitly because that is exactly where it differs from the venue:
+        a real order submitted outside the session queues until the open.
+        """
+        return {"is_open": self.market_open, "next_open": None, "next_close": None,
+                "source": "SimBroker (fills immediately by construction)"}
 
     def asset_status(self, tickers: list[str]) -> dict[str, AssetStatus]:
         return {t: AssetStatus(t, t not in self.not_tradable,
@@ -243,9 +257,18 @@ class AlpacaPaper:
 
     def account(self) -> dict[str, float]:
         a = self._client.get_account()
+        # All figures are passed through as the venue reports them. Alpaca's
+        # `buying_power` is ALREADY net of open buy orders, so callers must not
+        # subtract reserved amounts from it a second time. It also reflects margin:
+        # a paper account typically has multiplier 2, making buying_power about
+        # twice equity. `non_marginable_buying_power` is the unlevered figure, and
+        # qm/cycle.py caps affordability at cash so the book stays unlevered.
         return {"cash": float(a.cash), "market_value": float(a.long_market_value or 0),
                 "equity": float(a.equity),
                 "buying_power": float(getattr(a, "buying_power", a.cash) or 0),
+                "non_marginable_buying_power": float(
+                    getattr(a, "non_marginable_buying_power", a.cash) or 0),
+                "multiplier": float(getattr(a, "multiplier", 1) or 1),
                 "status": str(getattr(a.status, "value", a.status)),
                 "pattern_day_trader": bool(getattr(a, "pattern_day_trader", False)),
                 "trading_blocked": bool(getattr(a, "trading_blocked", False)),
@@ -281,8 +304,20 @@ class AlpacaPaper:
         return pd.Series(rows, dtype=float).sort_index()
 
     def clock(self) -> pd.Timestamp:
-        """The venue server time: an independent clock, used for attestation."""
+        """The venue server time. A local record only; see qm/cycle.py on evidence."""
         return pd.Timestamp(self._client.get_clock().timestamp)
+
+    def market_status(self) -> dict:
+        """Whether the session is open, and when it next opens or closes.
+
+        An order submitted outside the session is accepted and queued, not filled,
+        so acceptance must not read a non-fill as a failure.
+        """
+        c = self._client.get_clock()
+        return {"is_open": bool(c.is_open),
+                "next_open": str(getattr(c, "next_open", "")),
+                "next_close": str(getattr(c, "next_close", "")),
+                "source": "Alpaca /v2/clock"}
 
     def asset_status(self, tickers: list[str]) -> dict[str, AssetStatus]:
         """Per-asset tradable and fractionable flags, straight from the venue."""

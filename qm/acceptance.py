@@ -111,6 +111,22 @@ def read_only_check(broker: bk.Broker) -> CheckResult:
     except Exception as exc:  # noqa: BLE001
         r.unverified.append(f"venue clock unreadable: {exc}")
 
+    try:
+        mkt = broker.market_status()
+        r.detail["market"] = mkt
+        if mkt.get("is_open"):
+            r.note(f"market is OPEN (next close {mkt.get('next_close')})")
+        else:
+            r.note(f"market is CLOSED; next open {mkt.get('next_open')}. An order "
+                   f"submitted now will be accepted and queued, not filled.")
+    except Exception as exc:  # noqa: BLE001
+        r.unverified.append(f"market status unreadable: {exc}")
+
+    # Margin matters for an unlevered book: a paper account usually has multiplier 2.
+    mult = float(acct.get("multiplier", 1) or 1)
+    if mult > 1:
+        r.note(f"account multiplier is {mult:g}, so buying power is margin-inflated; "
+               f"affordability is capped at cash to keep the book unlevered")
     return r
 
 
@@ -118,7 +134,8 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
                      qty: float = DEFAULT_QTY,
                      root: Path = INTEGRATION_ROOT,
                      poll_attempts: int = POLL_ATTEMPTS,
-                     poll_seconds: float = POLL_SECONDS) -> CheckResult:
+                     poll_seconds: float = POLL_SECONDS,
+                     unwind: bool = True) -> CheckResult:
     """Step 2: one small order, retrieved by client_order_id, then reconciled.
 
     This is the test that closes the real gap. It proves four separate things that
@@ -147,8 +164,23 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
     except Exception as exc:  # noqa: BLE001
         r.unverified.append(f"asset status unreadable: {exc}")
 
+    # Market hours decide whether a non-fill is a finding or just the clock. An
+    # order placed outside the session is accepted and queued, so acceptance must
+    # not be rushed to beat an open, nor read a queued order as a failure.
+    market_open = True
+    try:
+        mkt = broker.market_status()
+        market_open = bool(mkt.get("is_open"))
+        r.detail["market"] = mkt
+        r.note("market is OPEN" if market_open else
+               f"market is CLOSED; next open {mkt.get('next_open')}. The probe will "
+               f"queue rather than fill, and that is not a failure.")
+    except Exception as exc:  # noqa: BLE001
+        r.unverified.append(f"market status unreadable: {exc}")
+
     before_pos = float(broker.positions().get(ticker, 0.0))
     before_cash = float(broker.account().get("cash", 0.0))
+    r.detail["before"] = {"position": before_pos, "cash": before_cash}
     oid = client_order_id(INTEGRATION_VERSION, cycle, ticker, "buy")
     order = bk.Order(ticker, "buy", qty, oid)
     led.append("order", {"ticker": ticker, "side": "buy", "qty": qty,
@@ -191,9 +223,14 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
         led.append("fill", {"ticker": ticker, "side": "buy", "qty": filled_qty,
                             "price": price, "commission": 0.0,
                             "client_order_id": oid}, cycle=cycle)
+    elif not market_open:
+        r.note("the order did not fill, which is expected with the market closed")
+        r.unverified.append("fill semantics, which need an open session to observe")
+        r.unverified.append("position and cash reconciliation against a real fill")
     else:
-        r.note("the order did not fill; this is expected outside market hours")
-        r.unverified.append("fill semantics on a resting order")
+        r.note("the market is open but the order has not filled within the poll "
+               "window; it may still be working")
+        r.unverified.append("fill semantics on a still-working order")
 
     # Reconcile: do we and the venue agree about the position and the cash move?
     after_pos = float(broker.positions().get(ticker, 0.0))
@@ -223,9 +260,58 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
            "venue_position": after_pos, "ledger_position": float(
                led.positions().get(ticker, 0.0))}
     led.append("reconcile", rec, cycle=cycle)
+
+    # Account-level isolation. Separate files are not enough: the probe moved real
+    # paper positions and cash, and the formal book must not open on top of it. The
+    # cleanest answer is a second paper account; failing that, the probe is closed
+    # here and the residual reported, so the starting balance is known rather than
+    # assumed. A position that cannot be closed is a hard failure, because leaving
+    # it would contaminate the first formal cycle.
+    if unwind and filled_qty > 0:
+        close_id = client_order_id(INTEGRATION_VERSION, cycle, ticker, "sell")
+        led.append("order", {"ticker": ticker, "side": "sell", "qty": filled_qty,
+                             "client_order_id": close_id,
+                             "note": "unwinding the integration probe"}, cycle=cycle)
+        try:
+            closed = broker.submit([bk.Order(ticker, "sell", filled_qty, close_id)])
+        except Exception as exc:  # noqa: BLE001
+            r.fail(f"could not submit the unwind: {exc}; the probe position is still "
+                   f"open and must be closed before the formal book is initialised")
+            return r
+        for f in closed:
+            led.append("fill", {"ticker": f.ticker, "side": f.side, "qty": f.qty,
+                                "price": f.price, "commission": f.commission,
+                                "client_order_id": f.client_order_id,
+                                "note": "unwind of the integration probe"},
+                       cycle=cycle)
+        final_pos = float(broker.positions().get(ticker, 0.0))
+        final_cash = float(broker.account().get("cash", 0.0))
+        r.detail["after_unwind"] = {"position": final_pos, "cash": final_cash}
+        if abs(final_pos - before_pos) > 1e-6:
+            r.fail(f"{ticker} position is {final_pos} after unwinding, not the "
+                   f"{before_pos} it started at; close it before initialising the "
+                   f"formal book")
+        else:
+            cost = before_cash - final_cash
+            r.note(f"probe unwound; {ticker} back to {before_pos}. Net cash cost of "
+                   f"the test: {cost:,.4f} (spread, slippage and any fees)")
+            r.detail["test_cost"] = cost
+            led.append("reconcile", {"ticker": ticker, "unwound": True,
+                                     "position_restored": final_pos,
+                                     "net_cash_cost": cost}, cycle=cycle)
+    elif unwind:
+        r.note("nothing filled, so there is no probe position to unwind")
+
     problems = led.verify()
     if problems:
         r.fail(f"integration ledger integrity: {problems}")
+    r.detail["broker_class"] = type(broker).__name__
+    r.detail["cycle"] = cycle
+    led.append("snapshot", {"broker_class": type(broker).__name__,
+                            "venue_verified": type(broker).__name__ == "AlpacaPaper",
+                            "findings": r.findings,
+                            "unverified": r.unverified,
+                            "passed": r.passed}, cycle=cycle)
     return r
 
 
@@ -241,7 +327,8 @@ def unverified_after(read: CheckResult | None,
         out += ["order submission against the live venue",
                 "retrieval by client_order_id",
                 "fill field semantics",
-                "position and cash reconciliation against the venue"]
+                "position and cash reconciliation against the venue",
+                "that the probe can be unwound and the balance restored"]
     else:
         out += integration.unverified
     return out

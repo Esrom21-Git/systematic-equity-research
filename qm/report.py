@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from .acceptance import INTEGRATION_ROOT, INTEGRATION_VERSION
 from .ledger import PAPER_DIR, Ledger
 from .runs import git_commit
 
@@ -174,6 +175,71 @@ def provenance(run_id: str, versions: list[str], root: Path = PAPER_DIR,
     return lines
 
 
+def broker_evidence(root: Path = INTEGRATION_ROOT) -> tuple[bool, list[str]]:
+    """Broker-confirmed results from the acceptance ledger, if any exist.
+
+    Returns (verified, lines). `verified` is True only when a run against
+    `AlpacaPaper` actually passed: the status stays UNTESTED until the venue calls
+    succeed, so a simulator run can never promote this section.
+    """
+    led = Ledger(INTEGRATION_VERSION, root=root)
+    records = led.read()
+    if not records:
+        return False, ["No acceptance run has been recorded at all."]
+
+    snaps = [r for r in records if r["kind"] == "snapshot"]
+    venue_runs = [s for s in snaps if s.get("venue_verified")]
+    lines: list[str] = []
+
+    if not venue_runs:
+        kinds = {s.get("broker_class") for s in snaps}
+        lines.append(
+            f"{len(snaps)} acceptance run(s) recorded, all against "
+            f"{', '.join(sorted(k for k in kinds if k)) or 'an unknown broker'}. "
+            f"None ran against the live venue, so nothing here is confirmed.")
+        return False, lines
+
+    latest = venue_runs[-1]
+    cycle = latest.get("cycle")
+    orders = [r for r in records if r["kind"] == "order" and r.get("cycle") == cycle]
+    fills = [r for r in records if r["kind"] == "fill" and r.get("cycle") == cycle]
+    recs = [r for r in records if r["kind"] == "reconcile" and r.get("cycle") == cycle]
+
+    lines.append(f"Acceptance run `{cycle}` against the live paper venue: "
+                 f"**{'PASS' if latest.get('passed') else 'FAIL'}**.")
+    lines.append("")
+    if orders:
+        lines += ["Broker-confirmed order ids:", ""]
+        for o in orders:
+            lines.append(f"- `{o['client_order_id']}` - {o['side']} "
+                         f"{o['qty']:g} {o['ticker']}"
+                         + (f" ({o['note']})" if o.get("note") else ""))
+        lines.append("")
+    if fills:
+        lines += ["Execution details:", "",
+                  "| Ticker | Side | Qty | Price | Order id |", "|---|---|---|---|---|"]
+        for f in fills:
+            lines.append(f"| {f['ticker']} | {f['side']} | {f['qty']:g} | "
+                         f"{float(f['price']):,.4f} | `{f['client_order_id']}` |")
+        lines.append("")
+    for r in recs:
+        if "net_cash_cost" in r:
+            lines.append(f"- probe unwound; position restored to "
+                         f"{r.get('position_restored')}, net cash cost of the test "
+                         f"{float(r['net_cash_cost']):,.4f}")
+        else:
+            lines.append(f"- reconciliation on {r.get('ticker')}: venue "
+                         f"{r.get('venue_position')}, ledger {r.get('ledger_position')}")
+    lines.append("")
+    lines += ["Findings:", ""] + [f"- {f}" for f in latest.get("findings", [])]
+    if latest.get("unverified"):
+        lines += ["", "Still unverified after this run:", ""]
+        lines += [f"- {u}" for u in latest["unverified"]]
+    lines += ["", f"Acceptance ledger integrity: "
+                  f"{', '.join(led.verify()) if led.verify() else 'OK'}"]
+    return bool(latest.get("passed")), lines
+
+
 def build(versions: list[str], root: Path = PAPER_DIR, run_id: str | None = None,
           supersedes: str | None = None,
           supersedes_reason: str | None = None) -> str:
@@ -256,22 +322,29 @@ def build(versions: list[str], root: Path = PAPER_DIR, run_id: str | None = None
     parts.append("")
 
     # ---- 3. broker integration ----------------------------------------------
-    broker = Section("3. Broker integration (Alpaca paper)", "UNTESTED")
-    broker.lines += [
-        "The adapter is written and credential-gated. It has never made a call, so "
-        "none of the following is verified against the venue:",
-        "",
-        "- order submission and acceptance",
-        "- `filled_qty` / `filled_avg_price` semantics on a partially filled order",
-        "- per-asset `tradable` and `fractionable` flags",
-        "- `get_order_by_client_id` lookup used for interrupted-submission recovery",
-        "- account and position reporting used for reconciliation",
-        "",
-        "All of these are currently verified only against the internal simulator, "
-        "which was written to the documented API and may differ from it. The next "
-        "broker milestone is a real paper submission, fill recovery and "
-        "reconciliation.",
-    ]
+    verified, evidence = broker_evidence()
+    broker = Section("3. Broker integration (Alpaca paper)",
+                     "VERIFIED against the live paper venue" if verified
+                     else "UNTESTED")
+    broker.lines += evidence
+    if not verified:
+        broker.lines += [
+            "",
+            "The adapter is written and credential-gated. Until the calls above "
+            "succeed, none of the following is verified against the venue:",
+            "",
+            "- order submission and acceptance",
+            "- `filled_qty` / `filled_avg_price` semantics on a partially filled order",
+            "- per-asset `tradable` and `fractionable` flags",
+            "- `get_order_by_client_id` lookup used for interrupted-submission recovery",
+            "- account, buying power and position reporting used for reconciliation",
+            "- that a probe position can be unwound and the balance restored",
+            "",
+            "All of these are currently verified only against the internal simulator, "
+            "which was written to the documented API and may differ from it. The next "
+            "broker milestone is a real paper submission, retrieval by client order "
+            "id, fill observation and reconciliation.",
+        ]
     parts.append(broker.render())
     parts.append("")
 

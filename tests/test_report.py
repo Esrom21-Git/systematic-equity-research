@@ -48,7 +48,7 @@ def test_broker_section_is_marked_untested(paper_root):
     text = rp.build(["demo-v1"], root=paper_root)
     broker = text.split("## 3. Broker integration")[1].split("## 4.")[0]
     assert "UNTESTED" in broker
-    assert "never made a call" in broker
+    assert "No acceptance run has been recorded" in broker
     assert "get_order_by_client_id" in broker
 
 
@@ -165,3 +165,70 @@ def test_provenance_says_so_when_there_is_no_evaluation_run(paper_root, monkeypa
     monkeypatch.setattr(rp, "latest_run", lambda *a, **k: None)
     text = rp.build(["demo-v1"], root=paper_root, run_id="r1")
     assert "| Evaluation run | none found |" in text
+
+
+# -- broker section cannot be promoted by a simulator run ----------------------
+
+
+def _acceptance_ledger(root, broker_class, passed=True):
+    from qm.acceptance import INTEGRATION_VERSION
+    led = Ledger(INTEGRATION_VERSION, root=root)
+    if not led.path.exists():
+        led.open_ledger(0.0, {"purpose": "test"})
+    cycle = "2026-12-01T000000Z"
+    led.append("order", {"ticker": "SPY", "side": "buy", "qty": 1.0,
+                         "client_order_id": "abc123"}, cycle=cycle)
+    led.append("fill", {"ticker": "SPY", "side": "buy", "qty": 1.0, "price": 501.25,
+                        "client_order_id": "abc123"}, cycle=cycle)
+    led.append("reconcile", {"ticker": "SPY", "unwound": True,
+                             "position_restored": 0.0,
+                             "net_cash_cost": 0.5}, cycle=cycle)
+    led.append("snapshot", {"broker_class": broker_class,
+                            "venue_verified": broker_class == "AlpacaPaper",
+                            "findings": ["position reconciles"],
+                            "unverified": [], "passed": passed}, cycle=cycle)
+    return led
+
+
+def test_no_acceptance_run_keeps_broker_untested(tmp_path):
+    verified, lines = rp.broker_evidence(root=tmp_path)
+    assert not verified
+    assert any("No acceptance run" in line for line in lines)
+
+
+def test_a_simulator_run_cannot_promote_the_broker_section(tmp_path, paper_root):
+    """Only a real venue run may change the status."""
+    _acceptance_ledger(tmp_path, "SimBroker")
+    verified, lines = rp.broker_evidence(root=tmp_path)
+    assert not verified
+    assert any("None ran against the live venue" in line for line in lines)
+
+
+def test_broker_section_stays_untested_in_the_full_report(tmp_path, paper_root,
+                                                          monkeypatch):
+    """A simulator acceptance run must not flip the status in the assembled report."""
+    real = rp.broker_evidence
+    _acceptance_ledger(tmp_path, "SimBroker")
+    monkeypatch.setattr(rp, "broker_evidence", lambda root=None: real(root=tmp_path))
+    text = rp.build(["demo-v1"], root=paper_root, run_id="r1")
+    section = text.split("## 3. Broker integration")[1].split("## 4.")[0]
+    assert "UNTESTED" in section
+    assert "None ran against the live venue" in section
+
+
+def test_a_live_venue_run_reports_order_ids_and_execution(tmp_path):
+    _acceptance_ledger(tmp_path, "AlpacaPaper")
+    verified, lines = rp.broker_evidence(root=tmp_path)
+    body = chr(10).join(lines)
+    assert verified
+    assert "abc123" in body, "broker-confirmed order id must be reported"
+    assert "501.25" in body, "execution price must be reported"
+    assert "net cash cost of the test" in body
+    assert "position reconciles" in body
+
+
+def test_a_failed_live_run_is_not_reported_as_verified(tmp_path):
+    _acceptance_ledger(tmp_path, "AlpacaPaper", passed=False)
+    verified, lines = rp.broker_evidence(root=tmp_path)
+    assert not verified
+    assert any("FAIL" in line for line in lines)

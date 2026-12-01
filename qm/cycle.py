@@ -510,9 +510,17 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
             led.append("incident", {"severity": "warn",
                                     "problem": f"could not check affordability: {exc}"},
                        cycle=cycle)
-        available = acct.get("buying_power")
-        if available is None:
-            available = float(acct.get("cash", 0.0)) - reserved
+        # The venue's buying power is ALREADY net of open buy orders, so `reserved`
+        # must not be subtracted from it again; it is kept only for the record. The
+        # figure is also margin-inflated -- an Alpaca paper account typically has
+        # multiplier 2 -- so affordability is capped at cash to keep an unlevered
+        # long-only book from buying on margin. The fallback, used only when the
+        # venue reports no buying power at all, is the one place `reserved` applies.
+        candidates = [float(acct[k]) for k in
+                      ("cash", "non_marginable_buying_power", "buying_power")
+                      if acct.get(k) is not None]
+        available = (min(candidates) if candidates
+                     else float(acct.get("cash", 0.0)) - reserved)
         needed = buy_notional * (1.0 + PAPER_RULES["affordability_margin"])
         if acct and needed > float(available):
             msg = (f"intended buys total {buy_notional:,.2f} but only "
@@ -522,6 +530,9 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
             led.append("incident", {"severity": "abort", "problem": msg,
                                     "buy_notional": buy_notional,
                                     "available": float(available),
+                                    "venue_cash": acct.get("cash"),
+                                    "venue_buying_power": acct.get("buying_power"),
+                                    "venue_multiplier": acct.get("multiplier"),
                                     "reserved_for_open_orders": reserved}, cycle=cycle)
             log.error("cycle %s blocked for %s: %s", cycle, strategy, msg)
             return CycleResult(strategy, cycle, len(targets), 0, 0, incidents,

@@ -678,7 +678,11 @@ def test_integration_test_submits_looks_up_and_reconciles(tmp_path):
     assert any("position reconciles" in f for f in r.findings)
     led = Ledger(acc.INTEGRATION_VERSION, root=tmp_path)
     assert led.verify() == []
-    assert led.positions().to_dict() == {"SPY": 1.0}
+    # The probe is unwound, so the book ends flat: separate files are not isolation,
+    # because the order moved real paper positions and cash.
+    assert led.positions().empty, "the probe must be closed, not left open"
+    assert any("probe unwound" in f for f in r.findings)
+    assert "test_cost" in r.detail
 
 
 def test_integration_test_fails_when_lookup_returns_nothing(tmp_path):
@@ -710,3 +714,125 @@ def test_unverified_list_is_explicit_before_anything_runs():
     assert any("read-only connection" in g for g in gaps)
     assert any("client_order_id" in g for g in gaps)
     assert any("reconciliation against the venue" in g for g in gaps)
+
+
+# -- buying power semantics ----------------------------------------------------
+
+
+def test_reserved_buying_power_is_not_subtracted_twice():
+    """The venue reports buying power already net of open buy orders.
+
+    Subtracting the reserve again would understate what is available and block
+    affordable rebalances for no reason.
+    """
+    b = bk.SimBroker(prices=pd.Series({"AAA": 10.0}), cash=1000.0)
+    b._open.append({"side": "buy", "notional": 400.0})
+    acct = b.account()
+    assert acct["buying_power"] == 600.0, "already net of the 400 reserve"
+    assert acct["reserved_for_open_orders"] == 400.0, "informational only"
+    # The cycle must use 600, not 600 - 400.
+    candidates = [float(acct[k]) for k in
+                  ("cash", "non_marginable_buying_power", "buying_power")
+                  if acct.get(k) is not None]
+    assert min(candidates) == 600.0
+
+
+def test_margin_inflated_buying_power_cannot_lever_the_book(cycle_inputs, tmp_path):
+    """An Alpaca paper account typically has multiplier 2.
+
+    Taking its buying power at face value would let an unlevered long-only book buy
+    about twice its equity. Affordability is capped at cash.
+    """
+    panel, px, asof, after_close = cycle_inputs
+    prices = px.loc[asof].dropna()
+    start = cy.PAPER_RULES["starting_cash"]
+
+    class Margin(bk.SimBroker):
+        def account(self):
+            a = super().account()
+            # The venue offers 2x, and reports cash honestly.
+            return a | {"buying_power": a["cash"] * 2,
+                        "non_marginable_buying_power": a["cash"],
+                        "multiplier": 2.0}
+
+    broker = Margin(prices=prices, cash=start)
+    r = cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path,
+                     now=after_close)
+    led = Ledger("equal_weight-v1", root=tmp_path)
+    bought = sum(float(f["qty"]) * float(f["price"])
+                 for f in led.read("fill") if f["side"] == "buy")
+    assert r.orders > 0
+    assert bought <= start * 1.001, f"bought {bought:,.2f} against {start:,.2f} cash"
+
+
+def test_simulator_and_adapter_agree_on_buying_power_keys():
+    """Consistency: the cycle reads the same keys from either broker."""
+    sim = bk.SimBroker(prices=pd.Series({"AAA": 1.0}), cash=10.0).account()
+    for key in ("cash", "buying_power", "non_marginable_buying_power", "multiplier"):
+        assert key in sim, f"the simulator must report {key} like the adapter does"
+    assert sim["multiplier"] == 1.0, "the simulator is an unlevered cash account"
+
+
+# -- market hours --------------------------------------------------------------
+
+
+def test_closed_market_makes_a_non_fill_a_note_not_a_failure(tmp_path):
+    """A regular-session order submitted overnight queues until the open."""
+    from qm import acceptance as acc
+
+    class Closed(bk.SimBroker):
+        def market_status(self):
+            return {"is_open": False, "next_open": "2026-12-01T14:30:00Z",
+                    "next_close": None, "source": "test"}
+
+        def submit(self, orders):
+            for o in orders:
+                self._accepted[o.client_order_id] = {
+                    "ticker": o.ticker, "side": o.side, "filled_qty": 0.0,
+                    "filled_avg_price": 0.0, "status": "new"}
+                self._open.append({"client_order_id": o.client_order_id,
+                                   "ticker": o.ticker, "side": o.side,
+                                   "qty": o.qty, "notional": 0.0, "status": "new"})
+            return []
+
+    b = Closed(prices=pd.Series({"SPY": 500.0}), cash=50_000.0)
+    r = acc.integration_test(b, ticker="SPY", qty=1.0, root=tmp_path,
+                             poll_attempts=1, poll_seconds=0)
+    assert r.passed, "a queued order is not an integration failure"
+    assert any("market is CLOSED" in f for f in r.findings)
+    assert any("expected with the market closed" in f for f in r.findings)
+    assert any("need an open session" in u for u in r.unverified)
+
+
+def test_read_only_check_reports_market_and_margin():
+    from qm import acceptance as acc
+
+    class Margin(bk.SimBroker):
+        def account(self):
+            return super().account() | {"multiplier": 4.0}
+
+        def market_status(self):
+            return {"is_open": False, "next_open": "2026-12-01T14:30:00Z",
+                    "next_close": None, "source": "test"}
+
+    r = acc.read_only_check(Margin(prices=pd.Series({"SPY": 1.0}), cash=100.0))
+    assert any("market is CLOSED" in f for f in r.findings)
+    assert any("multiplier is 4" in f and "unlevered" in f for f in r.findings)
+
+
+def test_unwind_failure_is_a_hard_failure(tmp_path):
+    """A probe position left open would contaminate the first formal cycle."""
+    from qm import acceptance as acc
+
+    class StuckSell(bk.SimBroker):
+        def submit(self, orders):
+            buys = [o for o in orders if o.side == "buy"]
+            if not buys:
+                return []          # sells silently do nothing
+            return super().submit(buys)
+
+    b = StuckSell(prices=pd.Series({"SPY": 500.0}), cash=50_000.0)
+    r = acc.integration_test(b, ticker="SPY", qty=1.0, root=tmp_path,
+                             poll_attempts=1, poll_seconds=0)
+    assert not r.passed
+    assert any("close it before initialising" in f for f in r.findings)
