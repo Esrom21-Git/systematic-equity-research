@@ -138,6 +138,26 @@ def _excess_table(run_dir: Path) -> list[str]:
     return rows
 
 
+def discover_versions(root: Path = PAPER_DIR) -> list[str]:
+    """Every ledger on disk, not just the current formal one.
+
+    The formal book moved to a fresh suffix so November's rehearsal balances could
+    not be counted as the opening position. Reporting only the current suffix would
+    have silently dropped that rehearsal history and December's skip record with it,
+    so the report reads what is actually there.
+    """
+    if not root.exists():
+        return []
+    found = sorted(d.name for d in root.iterdir()
+                   if d.is_dir() and (d / "ledger.jsonl").exists())
+    return found
+
+
+def version_label(version: str, formal_suffix: str) -> str:
+    """Whether a ledger is the formal record or preserved rehearsal history."""
+    return "formal" if version.endswith(f"-{formal_suffix}") else "rehearsal"
+
+
 def provenance(run_id: str, versions: list[str], root: Path = PAPER_DIR,
                supersedes: str | None = None,
                supersedes_reason: str | None = None) -> list[str]:
@@ -315,10 +335,13 @@ def build(versions: list[str], root: Path = PAPER_DIR, run_id: str | None = None
         if not s["exists"]:
             sim.lines.append(f"- `{v}`: no ledger.")
             continue
+        from .cycle import VERSION_SUFFIX
+        label = version_label(v, VERSION_SUFFIX)
         sim.lines.append(
-            f"- `{v}`: {s['records']} records, cycles {s['cycles'] or 'none'}, "
-            f"{s['fills']} fills, {s['positions']} positions, "
-            f"cash {s['cash']:,.2f}, integrity {', '.join(s['integrity'])}")
+            f"- `{v}` ({label}): {s['records']} records, "
+            f"cycles {s['cycles'] or 'none'}, {s['fills']} fills, "
+            f"{s['positions']} positions, cash {s['cash']:,.2f}, "
+            f"integrity {', '.join(s['integrity'])}")
         for cyc, reason, valued in s.get("skips", []):
             sim.lines.append(
                 f"  - **{cyc} skipped**: {reason}"
@@ -359,7 +382,18 @@ def build(versions: list[str], root: Path = PAPER_DIR, run_id: str | None = None
     parts.append("")
 
     # ---- 4. forward performance ---------------------------------------------
+    from .cycle import VERSION_SUFFIX
     fwd = Section("4. Forward performance", "no observations yet")
+    formal = [v for v in versions if version_label(v, VERSION_SUFFIX) == "formal"]
+    rehearsal = [v for v in versions if v not in formal]
+    if rehearsal:
+        fwd.lines += [
+            f"Rehearsal ledgers are excluded from forward performance: "
+            f"{', '.join(f'`{v}`' for v in rehearsal)}. Their simulator fills are "
+            f"preserved as history and are not part of the formal record, which "
+            f"starts fresh so those balances are never counted as an opening "
+            f"position.",
+            ""]
     all_skips = []
     for v in versions:
         all_skips += _ledger_summary(v, root).get("skips", [])
@@ -384,7 +418,7 @@ def build(versions: list[str], root: Path = PAPER_DIR, run_id: str | None = None
                    else "N/A - no portfolio had started |"))
         fwd.lines.append("")
     statuses = []
-    for v in versions:
+    for v in (formal or versions):
         status, lines = forward_performance(v, root)
         statuses.append(status)
         fwd.lines.append(f"**`{v}`** - {status}")

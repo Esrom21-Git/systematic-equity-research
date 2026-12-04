@@ -4,11 +4,22 @@ Three strategies, each with its own append-only ledger. **Our ledger is the syst
 record.** The broker is a counterparty reconciled against it every cycle; disagreement
 is logged as an incident, never resolved by adopting the broker's number.
 
-| Ledger | Strategy |
+| Ledger | Role |
 |---|---|
-| `mom_12_1-v1/ledger.jsonl` | plain 12-1 month momentum, top decile, equal weight |
-| `blend-v1/ledger.jsonl` | sign-aligned unweighted mean of the six features |
-| `equal_weight-v1/ledger.jsonl` | benchmark: all point-in-time members, equal weight |
+| `*-v1/` | **rehearsal, preserved.** November's simulator fills: 49 positions in momentum, 49 in blend, 496 in equal weight, plus the December skip. Not the formal record. |
+| `mom_12_1-v2/` | **formal**, plain 12-1 month momentum, top decile, equal weight |
+| `blend-v2/` | **formal**, sign-aligned unweighted mean of the six features |
+| `equal_weight-v2/` | **formal** benchmark: all point-in-time members, equal weight |
+
+The formal book starts in a **fresh ledger at `v2`**. The balance code reads fills, so
+leaving it in `v1` would have counted November's rehearsal positions as the opening
+book. `v1` is preserved untouched and still appears in the report, labelled
+`(rehearsal)`, with its fills excluded from forward performance.
+
+**One Alpaca paper account means one broker-executed strategy.** `BROKER_STRATEGY` in
+`qm/cycle.py` is `mom_12_1`; the others stay simulator-modelled so the comparison still
+exists, and the benchmark is tracked separately rather than competing for the same
+account. That also keeps the first broker reconciliation small enough to check by hand.
 
 Rules are frozen in `PAPER_RULES` (`qm/cycle.py`). Changing one requires a new version
 string and a new ledger, so a record is never a blend of two specifications. Starting

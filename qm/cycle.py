@@ -71,7 +71,17 @@ PAPER_RULES: dict[str, Any] = {
     "affordability_margin": 0.002,
 }
 STRATEGIES = {"mom_12_1": "mom_12_1", "blend": "blend", "equal_weight": None}
-VERSION_SUFFIX = "v1"
+# v1 holds November's rehearsal: simulator fills that left 49/49/496 positions and
+# a qualification record saying it is not the formal record. Those balances would be
+# counted as the opening book, so the formal record starts in a FRESH ledger at v2
+# and v1 is preserved untouched as rehearsal history.
+VERSION_SUFFIX = "v2"
+
+# One Alpaca paper account means one strategy can be broker-executed; the others are
+# modelled on the simulator so the comparison still exists. The benchmark is tracked
+# separately rather than competing for the same account, which also keeps the first
+# broker reconciliation small enough to actually verify by hand.
+BROKER_STRATEGY = "mom_12_1"
 MAX_STALE_BUSINESS_DAYS = 5
 # Below this the spread costs more than the rebalance is worth.
 MIN_TRADE_DOLLARS = 1.0
@@ -105,7 +115,12 @@ def signal_digest(payload: dict[str, Any]) -> str:
 
 
 def check_staleness(px: pd.DataFrame, now: pd.Timestamp | None = None) -> str | None:
-    """Return a problem description if the price data is too old to trade on.
+    """Is the price table as a whole too old to trade on?
+
+    This is the coarse check and it is deliberately not sufficient on its own: it
+    looks at the newest date anywhere in the table, so a single still-updating
+    ticker keeps it quiet while another has stopped. `check_required_closes` is the
+    per-ticker check that actually guards an order.
 
     Price bars are dated tz-naive while clocks (ours and the venue's) are UTC, so
     the comparison is done on calendar dates to keep the two comparable.
@@ -120,6 +135,55 @@ def check_staleness(px: pd.DataFrame, now: pd.Timestamp | None = None) -> str | 
         return (f"prices end {last.date()}, {gap} business days before {now.date()}; "
                 f"limit is {MAX_STALE_BUSINESS_DAYS}")
     return None
+
+
+def check_required_closes(px: pd.DataFrame, session: pd.Timestamp,
+                          required: list[str]) -> tuple[str | None, list[dict]]:
+    """Every name we need must have an observed close on `session`.
+
+    The whole-table check cannot see this. One current ticker whose feed is healthy
+    hides another that stopped updating, and the hidden one still gets a weight, a
+    price from whenever it last traded, and an order. That is the failure this
+    exists to catch.
+
+    `required` is every name the cycle depends on: the active members being scored
+    and everything already held, since a held name needs a mark even if it is not
+    being bought. An unchanged price is accepted -- a flat day is a real day -- but
+    an *absent* bar is not, and neither is a name whose last observation predates
+    the session.
+
+    Returns (problem or None, per-ticker detail). The detail names each offending
+    ticker and the last date it was actually seen, so the cause is diagnosable
+    rather than just reported.
+    """
+    session = pd.Timestamp(session).normalize()
+    index = px.index.normalize()
+    if session not in index:
+        return (f"the required session {session.date()} is absent from the price "
+                f"table entirely"), []
+
+    row = px.loc[px.index[index == session][0]]
+    problems: list[dict] = []
+    for ticker in sorted(set(required)):
+        if ticker not in px.columns:
+            problems.append({"ticker": ticker, "issue": "not in the price table",
+                             "last_seen": None})
+            continue
+        value = row.get(ticker)
+        if value is None or pd.isna(value):
+            seen = px[ticker].last_valid_index()
+            problems.append({
+                "ticker": ticker,
+                "issue": f"no close observed on {session.date()}",
+                "last_seen": None if seen is None else str(seen.date()),
+            })
+    if not problems:
+        return None, []
+    shown = ", ".join(
+        f"{p['ticker']} (last seen {p['last_seen'] or 'never'})" for p in problems[:8])
+    more = "" if len(problems) <= 8 else f" and {len(problems) - 8} more"
+    return (f"{len(problems)} required name(s) have no observed close on "
+            f"{session.date()}: {shown}{more}"), problems
 
 
 def target_weights(panel: pd.DataFrame, asof: pd.Timestamp, strategy: str,
@@ -269,7 +333,8 @@ def recover_interrupted(led: Ledger, broker: bk.Broker, version: str, cycle: str
 def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
               asof: pd.Timestamp, broker: bk.Broker,
               root: Any = None, now: pd.Timestamp | None = None,
-              require_closed_month: bool = True) -> CycleResult:
+              require_closed_month: bool = True,
+              required_names: list[str] | None = None) -> CycleResult:
     """Run one cycle for one strategy. Writes the decision before acting on it."""
     if strategy not in STRATEGIES:
         raise ValueError(f"unknown strategy {strategy!r}; expected {sorted(STRATEGIES)}")
@@ -346,6 +411,32 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
 
     prices = px.loc[asof].dropna()
     targets = target_weights(panel, asof, strategy, PAPER_RULES["top_frac"])
+
+    # Per-ticker close check. Everything the cycle depends on must have an observed
+    # close at the signal session. A failure here stops before any order OR equity
+    # mark is written -- recording a mark from a stale price puts a wrong number into
+    # the forward record just as surely as trading on it would.
+    #
+    # `required_names` must be every ACTIVE MEMBER, not just the names that reached
+    # `targets`. A member whose close is missing loses its features and is dropped by
+    # build_panel before scoring, so checking only the selected names would miss the
+    # exact failure this guards: a stock that silently left the universe because its
+    # feed stopped. Held names are always included, since a position needs a mark
+    # even when it is not being traded.
+    required = sorted(set(required_names or targets.index)
+                      | set(led.positions().index))
+    if required:
+        problem, detail = check_required_closes(px, asof, required)
+        if problem:
+            led.append("incident", {"severity": "abort", "problem": problem,
+                                    "missing_closes": detail,
+                                    "rule": "every required name needs an observed "
+                                            "close at the signal session"},
+                       cycle=cycle)
+            log.error("cycle %s blocked for %s: %s", cycle, strategy, problem)
+            return CycleResult(strategy, cycle, len(targets), 0, 0,
+                               [problem] + incidents, {}, {})
+
     if len(targets) < PAPER_RULES["min_names"]:
         problem = (f"only {len(targets)} names selected, below the "
                    f"{PAPER_RULES['min_names']} minimum")

@@ -327,6 +327,25 @@ def cmd_evaluate(a: argparse.Namespace) -> None:
         print(f"Saved to {out}")
 
 
+def _alert(subject: str, lines: list[str]) -> None:
+    """Deliver a failure where it will be seen, and record that we tried.
+
+    Writes an alert file the scheduler wrapper reads, and prints to stderr so a
+    console or log capture also carries it. Deliberately not email or a webhook:
+    an alert path that needs credentials is one that silently stops working.
+    """
+    import sys
+
+    out = Path("paper") / "alerts"
+    out.mkdir(parents=True, exist_ok=True)
+    stamp = f"{pd.Timestamp.now(tz='UTC'):%Y%m%dT%H%M%SZ}"
+    path = out / f"{stamp}_alert.txt"
+    body = chr(10).join([subject, ""] + lines)
+    path.write_text(body + chr(10), encoding="utf-8")
+    print(f"ALERT written to {path}", file=sys.stderr)
+    print(body, file=sys.stderr)
+
+
 def cmd_paper(a: argparse.Namespace) -> None:
     """Run one monthly paper cycle for each tracked strategy."""
     loaded = bk.load_env()
@@ -355,6 +374,18 @@ def cmd_paper(a: argparse.Namespace) -> None:
         print("DEMO: synthetic data, staleness measured against the data's own end,")
         print("      ledgers under paper/demo/ and not part of the forward record.")
         print()
+    # Every active member must have an observed close, not just the ones that
+    # survived into the panel. A member dropped because its feed stopped would
+    # otherwise never be checked.
+    if members is not None and asof in members.index:
+        row = members.loc[asof]
+        required_names = sorted(t for t in px.columns if bool(row.get(t, False)))
+    else:
+        # Synthetic data has no index membership, so every column is in scope.
+        required_names = sorted(px.columns)
+    print(f"required closes: {len(required_names)} active names"
+          + (" (+ anything held)" if required_names else ""))
+
     prices = px.loc[asof].dropna()
     results = []
     for strategy in sorted(cy.STRATEGIES):
@@ -362,7 +393,8 @@ def cmd_paper(a: argparse.Namespace) -> None:
                   else bk.get_broker("sim", prices=prices,
                                      cash=cy.PAPER_RULES["starting_cash"],
                                      slippage_bps=cy.PAPER_RULES["slippage_bps"]))
-        r = cy.run_cycle(strategy, panel, px, asof, broker, root=root, now=now)
+        r = cy.run_cycle(strategy, panel, px, asof, broker, root=root,
+                         now=now, required_names=required_names)
         results.append(r)
         print(f"-- {strategy} ({cy.version_for(strategy)}) cycle {r.cycle} --")
         print(f"   selected {r.signals} names, {r.orders} orders, {r.fills} fills")
@@ -381,6 +413,25 @@ def cmd_paper(a: argparse.Namespace) -> None:
     total = sum(len(r.incidents) for r in results)
     print(f"{len(results)} strategies, {total} incidents recorded.")
     print("Our ledger is the system of record; the broker is reconciled against it.")
+
+    # A run that aborted every book used to exit 0, so a scheduler saw success and
+    # nobody was told. Failure has to be visible in the exit code and in an alert,
+    # not only in the log nobody reads.
+    aborted = [r for r in results if r.orders == 0 and r.fills == 0 and r.incidents]
+    traded = [r for r in results if r.fills > 0]
+    if aborted:
+        print()
+        print(f"ALERT: {len(aborted)} of {len(results)} books submitted nothing.")
+        for r in aborted:
+            print(f"  {r.strategy}: {r.incidents[0]}")
+        _alert(f"qm paper: {len(aborted)}/{len(results)} books aborted",
+               [f"{r.strategy}: {'; '.join(r.incidents)}" for r in aborted])
+        if not traded:
+            print("No book traded. Exiting 2 so the scheduler records a failure.")
+            raise SystemExit(2)
+        print(f"{len(traded)} book(s) traded. Exiting 2 anyway: a partial run needs "
+              f"a human before the next cycle.")
+        raise SystemExit(2)
 
 
 def _require_alpaca() -> object:
@@ -524,7 +575,10 @@ def cmd_skip(a: argparse.Namespace) -> None:
 
 def cmd_report(a: argparse.Namespace) -> None:
     """Generate the monthly report, keeping the four kinds of evidence apart."""
-    versions = [cy.version_for(s) for s in sorted(cy.STRATEGIES)]
+    # All ledgers on disk plus the formal ones, so preserved rehearsal history and
+    # its skip records stay visible instead of vanishing when the suffix moves.
+    formal = [cy.version_for(s) for s in sorted(cy.STRATEGIES)]
+    versions = sorted(set(rp.discover_versions()) | set(formal))
     out = Path("research") / "reports"
     out.mkdir(parents=True, exist_ok=True)
     day = f"{pd.Timestamp.now(tz='UTC'):%Y-%m-%d}"

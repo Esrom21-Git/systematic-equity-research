@@ -238,7 +238,7 @@ def test_full_cycle_runs_and_reconciles(cycle_inputs, tmp_path):
                      root=tmp_path, now=after_close)
     assert r.signals > 0 and r.orders > 0 and r.fills == r.orders
     assert r.reconciliation["mismatched"] == 0
-    assert Ledger("equal_weight-v1", root=tmp_path).verify() == []
+    assert Ledger(cy.version_for("equal_weight"), root=tmp_path).verify() == []
 
 
 def test_signal_is_recorded_before_any_order(cycle_inputs, tmp_path):
@@ -251,7 +251,7 @@ def test_signal_is_recorded_before_any_order(cycle_inputs, tmp_path):
     broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=cy.PAPER_RULES["starting_cash"])
     cy.run_cycle("equal_weight", panel, px, asof, broker,
                  root=tmp_path, now=after_close)
-    records = Ledger("equal_weight-v1", root=tmp_path).read()
+    records = Ledger(cy.version_for("equal_weight"), root=tmp_path).read()
     signal_seq = next(r["seq"] for r in records if r["kind"] == "signal")
     order_seqs = [r["seq"] for r in records if r["kind"] == "order"]
     fill_seqs = [r["seq"] for r in records if r["kind"] == "fill"]
@@ -264,7 +264,7 @@ def test_signal_records_the_data_it_was_computed_from(cycle_inputs, tmp_path):
     broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=cy.PAPER_RULES["starting_cash"])
     cy.run_cycle("equal_weight", panel, px, asof, broker,
                  root=tmp_path, now=after_close)
-    signal = Ledger("equal_weight-v1", root=tmp_path).read("signal")[0]
+    signal = Ledger(cy.version_for("equal_weight"), root=tmp_path).read("signal")[0]
     assert signal["data"]["last_date"] <= str(asof.date()), (
         "the fingerprint must not include prices after the selection date")
     assert signal["n_names"] == len(signal["weights"])
@@ -277,7 +277,7 @@ def test_rerunning_a_cycle_does_not_double_the_book(cycle_inputs, tmp_path):
     first = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"])
     cy.run_cycle("equal_weight", panel, px, asof, first, root=tmp_path,
                  now=after_close)
-    led = Ledger("equal_weight-v1", root=tmp_path)
+    led = Ledger(cy.version_for("equal_weight"), root=tmp_path)
     before = led.positions()
 
     second = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"])
@@ -302,7 +302,7 @@ def test_cash_never_goes_negative_after_a_cycle(cycle_inputs, tmp_path):
                           slippage_bps=cy.PAPER_RULES["slippage_bps"])
     cy.run_cycle("equal_weight", panel, px, asof, broker,
                  root=tmp_path, now=after_close)
-    led = Ledger("equal_weight-v1", root=tmp_path)
+    led = Ledger(cy.version_for("equal_weight"), root=tmp_path)
     assert led.cash() > 0, f"cash went to {led.cash():.2f}"
     assert broker.account()["cash"] > 0
 
@@ -356,7 +356,7 @@ def test_cycle_submits_nothing_when_the_month_is_incomplete(cycle_inputs, tmp_pa
                      now=before_close)
     assert r.orders == 0 and r.fills == 0
     assert any("not complete" in i for i in r.incidents)
-    led = Ledger("equal_weight-v1", root=tmp_path)
+    led = Ledger(cy.version_for("equal_weight"), root=tmp_path)
     assert led.read("order") == [] and led.read("fill") == []
     assert led.read("incident"), "the block must be recorded, not merely returned"
 
@@ -414,7 +414,7 @@ def test_fill_lost_to_a_dropped_connection_is_recovered_on_restart(cycle_inputs,
     flaky = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"],
                          drop_after_accept=(victim,))
     cy.run_cycle("equal_weight", panel, px, asof, flaky, root=tmp_path, now=after_close)
-    led = Ledger("equal_weight-v1", root=tmp_path)
+    led = Ledger(cy.version_for("equal_weight"), root=tmp_path)
     assert victim not in led.positions().index, "the fill was lost, as intended"
     assert victim in flaky.positions().index, "but the venue holds it"
 
@@ -433,7 +433,7 @@ def test_recovery_does_not_duplicate_an_already_recorded_fill(cycle_inputs, tmp_
     prices = px.loc[asof].dropna()
     broker = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"])
     cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path, now=after_close)
-    led = Ledger("equal_weight-v1", root=tmp_path)
+    led = Ledger(cy.version_for("equal_weight"), root=tmp_path)
     before = led.positions()
     cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path, now=after_close)
     pd.testing.assert_series_equal(led.positions(), before)
@@ -453,7 +453,7 @@ def test_integrity_record_is_local_and_says_so(cycle_inputs, tmp_path):
     broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=cy.PAPER_RULES["starting_cash"],
                           now=after_close)
     cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path, now=after_close)
-    led = Ledger("equal_weight-v1", root=tmp_path)
+    led = Ledger(cy.version_for("equal_weight"), root=tmp_path)
     signal = led.read("signal")[0]
     rec = led.read("integrity")[0]
     assert rec["digest"] == signal["digest"], "the hash must cover the recorded selection"
@@ -471,7 +471,7 @@ def test_digest_detects_an_edited_selection(cycle_inputs, tmp_path):
     broker = bk.SimBroker(prices=px.loc[asof].dropna(), cash=cy.PAPER_RULES["starting_cash"],
                           now=after_close)
     cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path, now=after_close)
-    led = Ledger("equal_weight-v1", root=tmp_path)
+    led = Ledger(cy.version_for("equal_weight"), root=tmp_path)
     signal = led.read("signal")[0]
     tampered = {k: signal[k] for k in ("asof", "strategy", "n_names", "weights", "data")}
     first = sorted(tampered["weights"])[0]
@@ -537,7 +537,7 @@ def test_cycle_waits_when_the_window_has_not_opened(cycle_inputs, tmp_path):
     r = cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path,
                      now=_window_now(asof, -pd.Timedelta(hours=2)))
     assert r.orders == 0 and any("has not opened" in i for i in r.incidents)
-    assert Ledger("equal_weight-v1", root=tmp_path).read("order") == []
+    assert Ledger(cy.version_for("equal_weight"), root=tmp_path).read("order") == []
 
 
 def test_missed_window_submits_nothing_and_retains_holdings(cycle_inputs, tmp_path):
@@ -549,7 +549,7 @@ def test_missed_window_submits_nothing_and_retains_holdings(cycle_inputs, tmp_pa
                      now=_window_now(asof, pd.Timedelta(days=4)))
     assert r.orders == 0 and r.fills == 0
     assert any("has passed" in i for i in r.incidents)
-    led = Ledger("equal_weight-v1", root=tmp_path)
+    led = Ledger(cy.version_for("equal_weight"), root=tmp_path)
     assert led.read("order") == [], "a late restart must not initiate missed trades"
     assert led.positions().empty, "nothing held, and nothing bought late"
     # The month is still accounted for: a snapshot and a reconcile were written.
@@ -566,7 +566,7 @@ def test_missed_window_still_recovers_an_interrupted_submission(cycle_inputs, tm
                          drop_after_accept=(victim,))
     cy.run_cycle("equal_weight", panel, px, asof, flaky, root=tmp_path,
                  now=_window_now(asof, pd.Timedelta(minutes=1)))
-    led = Ledger("equal_weight-v1", root=tmp_path)
+    led = Ledger(cy.version_for("equal_weight"), root=tmp_path)
     assert victim not in led.positions().index
 
     r2 = cy.run_cycle("equal_weight", panel, px, asof, flaky, root=tmp_path,
@@ -594,7 +594,7 @@ def test_balance_mismatch_blocks_new_orders(cycle_inputs, tmp_path):
                      now=after_close)
     assert r.orders == 0 and r.fills == 0
     assert any("no explanation record" in i for i in r.incidents)
-    led = Ledger("equal_weight-v1", root=tmp_path)
+    led = Ledger(cy.version_for("equal_weight"), root=tmp_path)
     assert led.read("order") == [], "nothing may be submitted while unexplained"
     aborts = [i for i in led.read("incident") if i["severity"] == "abort"]
     assert aborts, "the block must be recorded as an abort"
@@ -605,7 +605,7 @@ def test_an_explanation_record_permits_proceeding(cycle_inputs, tmp_path):
     panel, px, asof, after_close = cycle_inputs
     prices = px.loc[asof].dropna()
     broker = bk.SimBroker(prices=prices, cash=cy.PAPER_RULES["starting_cash"] * 3)
-    led = Ledger("equal_weight-v1", root=tmp_path)
+    led = Ledger(cy.version_for("equal_weight"), root=tmp_path)
     led.open_ledger(cy.PAPER_RULES["starting_cash"],
                     cy.PAPER_RULES | {"strategy": "equal_weight"})
     led.append("explanation", {"reason": "funded the paper account by hand"},
@@ -630,7 +630,7 @@ def test_unaffordable_buys_are_blocked_not_trimmed(cycle_inputs, tmp_path):
                      now=after_close)
     assert r.orders == 0 and r.fills == 0
     assert any("is available at the venue" in i for i in r.incidents)
-    assert Ledger("equal_weight-v1", root=tmp_path).read("order") == []
+    assert Ledger(cy.version_for("equal_weight"), root=tmp_path).read("order") == []
 
 
 def test_open_buy_orders_reserve_buying_power():
@@ -760,7 +760,7 @@ def test_margin_inflated_buying_power_cannot_lever_the_book(cycle_inputs, tmp_pa
     broker = Margin(prices=prices, cash=start)
     r = cy.run_cycle("equal_weight", panel, px, asof, broker, root=tmp_path,
                      now=after_close)
-    led = Ledger("equal_weight-v1", root=tmp_path)
+    led = Ledger(cy.version_for("equal_weight"), root=tmp_path)
     bought = sum(float(f["qty"]) * float(f["price"])
                  for f in led.read("fill") if f["side"] == "buy")
     assert r.orders > 0

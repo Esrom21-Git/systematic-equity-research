@@ -356,3 +356,48 @@ def test_skip_values_a_held_book_when_the_bar_exists(tmp_path, monkeypatch):
     skip = led.read("skip")[0]
     assert skip["valued"] is True
     assert "real return" in skip["valuation_note"]
+
+
+# -- rehearsal history must not vanish when the formal suffix moves ------------
+
+
+def test_discover_finds_every_ledger_not_just_the_formal_one(tmp_path):
+    from qm.ledger import Ledger as L
+    for v in ("mom_12_1-v1", "mom_12_1-v2", "blend-v1"):
+        led = L(v, root=tmp_path)
+        led.open_ledger(100_000.0, {"v": v})
+    assert rp.discover_versions(tmp_path) == ["blend-v1", "mom_12_1-v1", "mom_12_1-v2"]
+
+
+def test_discover_ignores_directories_without_a_ledger(tmp_path):
+    (tmp_path / "not-a-ledger").mkdir()
+    assert rp.discover_versions(tmp_path) == []
+
+
+def test_versions_are_labelled_rehearsal_or_formal():
+    assert rp.version_label("mom_12_1-v2", "v2") == "formal"
+    assert rp.version_label("mom_12_1-v1", "v2") == "rehearsal"
+
+
+def test_rehearsal_fills_are_excluded_from_forward_performance(tmp_path):
+    """November's simulator balances must never count as an opening position."""
+    from qm.cycle import VERSION_SUFFIX
+    from qm.ledger import Ledger as L
+
+    rehearsal = L(f"demo-v{int(VERSION_SUFFIX[1:]) - 1}", root=tmp_path)
+    rehearsal.open_ledger(100_000.0, {"purpose": "rehearsal"})
+    rehearsal.append("fill", {"ticker": "AAA", "side": "buy", "qty": 49.0,
+                              "price": 100.0}, cycle="2026-11")
+    rehearsal.append("snapshot", {"cash": 1.0, "equity": 99_000.0}, cycle="2026-11")
+    rehearsal.append("snapshot", {"cash": 1.0, "equity": 95_000.0}, cycle="2026-12")
+
+    formal = L(f"demo-{VERSION_SUFFIX}", root=tmp_path)
+    formal.open_ledger(100_000.0, {"purpose": "formal"})
+
+    text = rp.build(rp.discover_versions(tmp_path), root=tmp_path, run_id="r1")
+    forward = text.split("## 4. Forward performance")[1]
+    assert "Rehearsal ledgers are excluded" in forward
+    assert "no observations yet" in forward, (
+        "the rehearsal's two marks must not become a forward return")
+    sim = text.split("## 2. Simulator results")[1].split("## 3.")[0]
+    assert "(rehearsal)" in sim, "but the history stays visible"

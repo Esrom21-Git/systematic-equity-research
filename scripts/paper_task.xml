@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Registered DISABLED and simulator-only. See scripts/README.md.
+
+  EndBoundary must be AFTER the final intended run: Windows will not start a task
+  once the trigger's end boundary has passed. Edit both boundaries to local time
+  before registering, so the start falls inside the frozen execution window
+  (09:35-09:45 America/New_York on the session after the signal session).
+-->
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>quant-momentum: one paper cycle, simulator only. Exit code is
+    passed through so a failed run shows a nonzero LastTaskResult.</Description>
+    <URI>\quant-momentum paper</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>2027-01-04T06:35:00</StartBoundary>
+      <EndBoundary>2027-01-05T00:00:00</EndBoundary>
+      <Enabled>true</Enabled>
+      <ScheduleByMonth>
+        <DaysOfMonth><Day>4</Day></DaysOfMonth>
+        <Months><January /></Months>
+      </ScheduleByMonth>
+    </CalendarTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <Enabled>false</Enabled>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <!-- No catch-up: a missed window must be skipped, not run late. -->
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <ExecutionTimeLimit>PT30M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>powershell.exe</Command>
+      <Arguments>-NoProfile -ExecutionPolicy Bypass -File "scripts\paper_cycle.ps1"</Arguments>
+      <WorkingDirectory>C:\Users\kidan\Qunt_Momentum001\quant-momentum</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
