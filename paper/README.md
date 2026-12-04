@@ -68,6 +68,48 @@ qm paper --broker alpaca         # needs .env with paper credentials
 Credentials live in `.env` (git-ignored). Copy `.env.example`. Paper keys only; never
 commit them and never paste a secret into a chat or an issue. If one is exposed, rotate it.
 
+### Failure rehearsal and Windows scheduling
+
+Run `python -m pip install -e ".[dev]"` and `python -m pytest -v tests/test_paper_faults.py`.
+The real CLI runs in disposable directories, with an offline price fixture and a clock
+inside the frozen window. Clean data must produce simulated fills and reconciliation.
+A missing required ticker, or one with only a prior session's close, must deliver a JSON
+alert to the test HTTP receiver, exit 2, and write no order, fill, or equity snapshot to
+the affected book. An unchanged price observed on the correct date is valid. The check
+uses raw, dated closes and the full point-in-time membership list plus held positions;
+a provider falsely stamping an old price with today's date cannot be detected this way.
+
+On Windows the same suite registers a uniquely named **disposable** task, confirms it
+imports disabled, starts only its offline rehearsal on demand, checks the scheduler's
+`LastTaskResult` and receipt at the receiver, then removes it. A Linux pass does not
+verify this step.
+
+To prepare a deployment definition on the Windows host, use the installed environment's
+Python and a private state directory outside the checkout. This example covers the one
+signal month **December 2026** (execution in January 2027):
+
+```powershell
+$state = Join-Path $env:LOCALAPPDATA "QM-paper-simulator"
+New-Item -ItemType Directory -Force $state | Out-Null
+python -m qm.paper_task render --first-signal-month 2026-12 --last-signal-month 2026-12 --state-dir "$state" --output "$state\monthly.xml"
+```
+
+Rendering only writes an XML file and refuses to overwrite it. If imported, it is
+**disabled**. Each trigger uses the exchange calendar and expires at the end of its
+frozen execution window; there is no delayed start, retry, or start on demand. The
+task is bound to the registering user's interactive session and the exact Python
+interpreter used to render it. For real-data simulation install `.[data,dev]` there.
+Configure a receiver that accepts a JSON POST and returns 2xx in the private
+`alert-url.txt` in the state directory; never commit its URL. Review delivery before
+enabling any simulator schedule. The wrapper logs the child exit code to `paper-task.log`
+and returns it unchanged. Replay uses `paper/replay/`; scheduled simulation refreshes bars
+and keeps its separate book in `paper/scheduled-sim/` within that state directory.
+
+The task has no route to Alpaca. Before considering a separate venue rollout, complete
+the read-only check and both reconciled probes, isolate each book's venue account, and
+establish opening balances independent of the qualified November simulator fills.
+Nothing in a rehearsal starts the formal record, backfills December, or supplies a return.
+
 ## What the cycle enforces
 
 - **Month must be over.** The exchange calendar (`exchange_calendars`, XNYS) decides,

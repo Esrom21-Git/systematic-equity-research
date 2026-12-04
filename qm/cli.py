@@ -22,6 +22,7 @@ from .data import CACHE, close_matrix, demo_ohlcv, load_ohlcv
 from .factor_lab import DEMO_LOG_PATH, LOG_PATH, logged_trials
 from .factor_lab import evaluate as run_factor_lab
 from .features import FEATURES, build_panel, month_ends
+from .ledger import Ledger
 from .model import feature_importance, naive_blend, walk_forward
 from .runs import save_run
 from .universe import coverage, ever_members, members_on, membership_mask
@@ -39,12 +40,12 @@ BENCHMARK = "equal weight (benchmark)"
 Loaded = tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame | None]
 
 
-def _load(demo: bool, years: int, pit: bool) -> Loaded:
+def _load(demo: bool, years: int, pit: bool, refresh: bool = False) -> Loaded:
     if demo:
         ohlcv = demo_ohlcv(years=years)
         return ohlcv, close_matrix(ohlcv), None
     start = pd.Timestamp.today() - pd.DateOffset(years=years)
-    ohlcv = load_ohlcv(ever_members(start), years)
+    ohlcv = load_ohlcv(ever_members(start), years, refresh=refresh)
     px = close_matrix(ohlcv)
     members = membership_mask(px.index, list(px.columns)) if pit else None
     if pit:
@@ -330,7 +331,7 @@ def cmd_evaluate(a: argparse.Namespace) -> None:
 def cmd_paper(a: argparse.Namespace) -> None:
     """Run one monthly paper cycle for each tracked strategy."""
     if a.broker == "alpaca":
-        if a.sim_replay or a.demo:
+        if a.sim_replay or a.isolated_sim or a.demo:
             raise SystemExit("A replay or demo is simulator-only.")
         bk.load_env()
         ok, why = bk.credentials_present()
@@ -349,9 +350,10 @@ def cmd_paper(a: argparse.Namespace) -> None:
         root = Path("paper/replay")
         print(f"SIMULATOR REPLAY: clock {now}, isolated ledgers in {root}")
     else:
-        _, px, members = _load(a.demo, a.years, pit=True)
+        _, px, members = _load(a.demo, a.years, pit=True, refresh=a.isolated_sim)
         now = px.index.max() if a.demo else None
-        root = Path("paper/demo") if a.demo else None
+        root = (Path("paper/demo") if a.demo else
+                Path("paper/scheduled-sim") if a.isolated_sim else None)
     month = pd.Period(a.signal_month, freq="M").start_time if a.signal_month else px.index.max()
     asof = mcal.month_end_session(month)
     px = px.loc[:asof]
@@ -365,10 +367,18 @@ def cmd_paper(a: argparse.Namespace) -> None:
     prices = px.reindex(index=[asof]).iloc[0].dropna()
     results = []
     for strategy in sorted(cy.STRATEGIES):
-        broker = (bk.get_broker("alpaca") if a.broker == "alpaca"
-                  else bk.get_broker("sim", prices=prices,
-                                     cash=cy.PAPER_RULES["starting_cash"],
-                                     slippage_bps=cy.PAPER_RULES["slippage_bps"]))
+        if a.broker == "alpaca":
+            broker = bk.get_broker("alpaca")
+        else:
+            sim_state = {}
+            if root is not None and (a.isolated_sim or a.sim_replay):
+                book = Ledger(cy.version_for(strategy), root=root)
+                if book.path.exists():
+                    # Simulator continuity only. Never seed a venue from our ledger.
+                    sim_state = {"cash": book.cash(), "_qty": book.positions().to_dict(),
+                                 "_seen": book.submitted_order_ids()}
+            broker = bk.SimBroker(prices=prices, slippage_bps=cy.PAPER_RULES["slippage_bps"],
+                                  **({"cash": cy.PAPER_RULES["starting_cash"]} | sim_state))
         r = cy.run_cycle(strategy, panel, px, asof, broker, root=root, now=now,
                          required_names=required)
         results.append(r)
@@ -486,8 +496,14 @@ def cmd_skip(a: argparse.Namespace) -> None:
             led.open_ledger(cy.PAPER_RULES["starting_cash"],
                             cy.PAPER_RULES | {"strategy": strategy})
 
-    # Prices are only needed if something is actually held.
-    holders = {v: led for v, led in ledgers.items() if len(led.positions())}
+    pending = {}
+    for version, led in ledgers.items():
+        if led.read("skip", cycle=a.cycle):
+            print(f"{version}: {a.cycle} already recorded as skipped; unchanged")
+        else:
+            pending[version] = led
+    # A retry must not need a new quote for an already recorded skip.
+    holders = {v: led for v, led in pending.items() if len(led.positions())}
     prices, session = None, None
     if holders:
         _, px, _ = _load(a.demo, a.years, pit=True)
@@ -507,10 +523,7 @@ def cmd_skip(a: argparse.Namespace) -> None:
             raise SystemExit(2)
         print(f"valuing at {session.date()} ({len(prices)} marks)")
 
-    for version, led in ledgers.items():
-        if [r for r in led.read("skip") if r.get("cycle") == a.cycle]:
-            print(f"{version}: {a.cycle} already recorded as skipped; unchanged")
-            continue
+    for version, led in pending.items():
         held = led.positions()
         if len(held):
             snap = led.snapshot(prices)
@@ -673,6 +686,8 @@ def main(argv: list[str] | None = None) -> None:
                     help="offline simulator fixture: closes.parquet and clock.txt; isolated ledger")
     pp.add_argument("--signal-month", metavar="YYYY-MM",
                     help="require this month's final session, regardless of feed end date")
+    pp.add_argument("--isolated-sim", action="store_true",
+                    help="refresh real bars; use only simulator state under paper/scheduled-sim")
     pp.set_defaults(func=cmd_paper)
 
     bc = sub.add_parser("broker-check",
