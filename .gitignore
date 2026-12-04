@@ -11,3 +11,4 @@ research/runs/
 .vscode/
 research/factor_log_demo.jsonl
 paper/demo/
+paper/replay/

@@ -15,8 +15,8 @@ from . import broker as bk
 from . import cycle as cy
 from . import evaluate as ev
 from . import market_calendar as mcal
+from . import paper_alerts, stats
 from . import report as rp
-from . import stats
 from .config import FactorLabConfig, ResearchConfig
 from .data import CACHE, close_matrix, demo_ohlcv, load_ohlcv
 from .factor_lab import DEMO_LOG_PATH, LOG_PATH, logged_trials
@@ -24,7 +24,7 @@ from .factor_lab import evaluate as run_factor_lab
 from .features import FEATURES, build_panel, month_ends
 from .model import feature_importance, naive_blend, walk_forward
 from .runs import save_run
-from .universe import coverage, ever_members, membership_mask
+from .universe import coverage, ever_members, members_on, membership_mask
 
 log = logging.getLogger("qm")
 KRONOS_CACHE = CACHE / "kronos.parquet"
@@ -329,40 +329,48 @@ def cmd_evaluate(a: argparse.Namespace) -> None:
 
 def cmd_paper(a: argparse.Namespace) -> None:
     """Run one monthly paper cycle for each tracked strategy."""
-    loaded = bk.load_env()
-    if loaded:
-        print(f"loaded {len(loaded)} variables from .env")
-    ok, why = bk.credentials_present()
-    print(f"Alpaca paper credentials: {why}")
-    if a.broker == "alpaca" and not ok:
-        raise SystemExit(
-            "Cannot use --broker alpaca without credentials. Copy .env.example to "
-            ".env and fill in your paper keys, or run with --broker sim.")
+    if a.broker == "alpaca":
+        if a.sim_replay or a.demo:
+            raise SystemExit("A replay or demo is simulator-only.")
+        bk.load_env()
+        ok, why = bk.credentials_present()
+        if not ok:
+            raise SystemExit(f"Cannot use --broker alpaca: {why}. Use paper keys or --broker sim.")
 
-    _, px, members = _load(a.demo, a.years, pit=True)
-    panel, asof = cy.prepare_panel(px, members)
-    print(f"selection date: {asof.date()}  ({px.shape[1]} tickers)")
-    stale = cy.check_staleness(px, px.index.max() if a.demo else None)
-    print(f"staleness: {stale if stale else 'prices are current'}")
-    print()
-
-    # Synthetic prices end when the generator says they do, so comparing them with
-    # the wall clock measures the fixture, not the pipeline. Demo runs also write to
-    # their own directory so they can never pollute the real forward record.
-    now = px.index.max() if a.demo else None
-    root = Path("paper/demo") if a.demo else None
-    if a.demo:
-        print("DEMO: synthetic data, staleness measured against the data's own end,")
-        print("      ledgers under paper/demo/ and not part of the forward record.")
-        print()
-    prices = px.loc[asof].dropna()
+    if a.sim_replay and a.demo:
+        raise SystemExit("Choose either --demo or --sim-replay.")
+    if a.sim_replay:
+        # Raw, unfilled session closes; replay input and wall clock never reach a venue.
+        px = pd.read_parquet(a.sim_replay / "closes.parquet").sort_index()
+        now = pd.Timestamp((a.sim_replay / "clock.txt").read_text().strip())
+        if now.tzinfo is None:
+            raise SystemExit("Replay clock needs an explicit timezone.")
+        members = membership_mask(px.index, list(px.columns))
+        root = Path("paper/replay")
+        print(f"SIMULATOR REPLAY: clock {now}, isolated ledgers in {root}")
+    else:
+        _, px, members = _load(a.demo, a.years, pit=True)
+        now = px.index.max() if a.demo else None
+        root = Path("paper/demo") if a.demo else None
+    month = pd.Period(a.signal_month, freq="M").start_time if a.signal_month else px.index.max()
+    asof = mcal.month_end_session(month)
+    px = px.loc[:asof]
+    required = list(px.columns) if a.demo else members_on(asof)
+    if px.empty:
+        paper_alerts.alert("all", str(asof.date()), [
+            f"No price history through the expected session {asof.date()}: {', '.join(required)}"])
+        raise SystemExit(2)
+    panel, _ = cy.prepare_panel(px, members)
+    print(f"required signal session: {asof.date()} ({len(required)} point-in-time names)")
+    prices = px.reindex(index=[asof]).iloc[0].dropna()
     results = []
     for strategy in sorted(cy.STRATEGIES):
         broker = (bk.get_broker("alpaca") if a.broker == "alpaca"
                   else bk.get_broker("sim", prices=prices,
                                      cash=cy.PAPER_RULES["starting_cash"],
                                      slippage_bps=cy.PAPER_RULES["slippage_bps"]))
-        r = cy.run_cycle(strategy, panel, px, asof, broker, root=root, now=now)
+        r = cy.run_cycle(strategy, panel, px, asof, broker, root=root, now=now,
+                         required_names=required)
         results.append(r)
         print(f"-- {strategy} ({cy.version_for(strategy)}) cycle {r.cycle} --")
         print(f"   selected {r.signals} names, {r.orders} orders, {r.fills} fills")
@@ -375,12 +383,16 @@ def cmd_paper(a: argparse.Namespace) -> None:
                   f"{r.reconciliation['names_checked']} positions")
         for i in r.incidents:
             print(f"   INCIDENT: {i}")
+        if r.failed:
+            paper_alerts.alert(strategy, r.cycle, r.incidents)
         print(f"   ledger: {(root or Path('paper'))}/{cy.version_for(strategy)}/ledger.jsonl")
         print()
 
     total = sum(len(r.incidents) for r in results)
     print(f"{len(results)} strategies, {total} incidents recorded.")
     print("Our ledger is the system of record; the broker is reconciled against it.")
+    if any(r.failed for r in results):
+        raise SystemExit(2)
 
 
 def _require_alpaca() -> object:
@@ -487,6 +499,12 @@ def cmd_skip(a: argparse.Namespace) -> None:
                 f"needs a month-end valuation, so refusing to record a skip without "
                 f"one while {len(holders)} ledger(s) hold positions.")
         prices = px.loc[session].dropna()
+        # Preflight every held book before appending any skip or valuation.
+        problems = cy.quote_problems(px, session, set().union(
+            *(led.positions().index for led in holders.values())))
+        if problems:
+            paper_alerts.alert("skip", a.cycle, list(problems.values()))
+            raise SystemExit(2)
         print(f"valuing at {session.date()} ({len(prices)} marks)")
 
     for version, led in ledgers.items():
@@ -651,6 +669,10 @@ def main(argv: list[str] | None = None) -> None:
     common(pp)
     pp.add_argument("--broker", choices=["sim", "alpaca"], default="sim",
                     help="sim needs no credentials and no network (default)")
+    pp.add_argument("--sim-replay", type=Path, metavar="DIR",
+                    help="offline simulator fixture: closes.parquet and clock.txt; isolated ledger")
+    pp.add_argument("--signal-month", metavar="YYYY-MM",
+                    help="require this month's final session, regardless of feed end date")
     pp.set_defaults(func=cmd_paper)
 
     bc = sub.add_parser("broker-check",
