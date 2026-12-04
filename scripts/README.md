@@ -36,9 +36,24 @@ schtasks /Query  /TN "quant-momentum paper" /V /FO LIST | Select-String "Status|
 schtasks /Delete /TN "quant-momentum paper" /F
 ```
 
-Edit `StartBoundary` and `EndBoundary` in `paper_task.xml` before registering. Both are
-local time. The start must fall inside the execution window on the target session, and
-the end must be after the last run you intend.
+Three fields in `paper_task.xml` must be edited before registering:
+
+- **`WorkingDirectory`** - ships as the placeholder `%QM_REPO%`. Replace it with your
+  own checkout path. It is a placeholder on purpose: a committed absolute path would
+  publish whoever's machine it came from, and `tests/test_scheduler.py` fails if one
+  reappears.
+- **`StartBoundary`** - local time, and it must fall inside the execution window on
+  the target session.
+- **`EndBoundary`** - after the last run you intend.
+
+```powershell
+# substitute your checkout, then register the local copy
+(Get-Content scripts\paper_task.xml) -replace '%QM_REPO%', (Get-Location).Path |
+  Set-Content scripts\paper_task.local.xml
+schtasks /Create /TN "quant-momentum paper" /XML scripts\paper_task.local.xml
+```
+
+`paper_task.local.xml` is git-ignored, so your path stays on your machine.
 
 The file is UTF-8. If `schtasks` rejects it (older builds insist on UTF-16):
 

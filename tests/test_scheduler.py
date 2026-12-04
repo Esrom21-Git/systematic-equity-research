@@ -232,3 +232,25 @@ def test_wrapper_passes_the_exit_code_through():
     wrapper = (Path("scripts") / "paper_cycle.ps1").read_text(encoding="utf-8")
     assert "$code = $LASTEXITCODE" in wrapper
     assert "exit $code" in wrapper
+
+
+def test_the_task_definition_contains_no_absolute_user_path():
+    """A committed absolute path publishes whoever's machine it came from.
+
+    This leaked once: the XML shipped with a real home directory in
+    WorkingDirectory. The placeholder is substituted at registration time.
+    """
+    import re
+    xml = (Path("scripts") / "paper_task.xml").read_text(encoding="utf-8")
+    assert not re.search(r"[A-Za-z]:\\Users\\\\", xml), "no Windows home directory"
+    assert not re.search(r"/home/|/Users/", xml), "no POSIX home directory"
+    assert "%QM_REPO%" in xml, "the placeholder must be present to substitute"
+
+
+def test_no_tracked_file_carries_a_local_home_directory():
+    """Repo-wide guard, since the same mistake is easy to repeat elsewhere."""
+    import subprocess
+    out = subprocess.run(["git", "grep", "-lIE", r"[A-Za-z]:\\Users\\[A-Za-z0-9]"],
+                         capture_output=True, text=True)
+    offenders = [f for f in out.stdout.split() if f]
+    assert not offenders, f"absolute home paths in tracked files: {offenders}"

@@ -2,10 +2,14 @@
 <!--
   Registered DISABLED and simulator-only. See scripts/README.md.
 
-  EndBoundary must be AFTER the final intended run: Windows will not start a task
-  once the trigger's end boundary has passed. Edit both boundaries to local time
-  before registering, so the start falls inside the frozen execution window
-  (09:35-09:45 America/New_York on the session after the signal session).
+  Three things must be edited before registering:
+
+    * WorkingDirectory - your own checkout path. The placeholder is deliberate:
+      a committed absolute path would publish whoever's machine it came from.
+    * StartBoundary - local time, inside the frozen execution window
+      (09:35-09:45 America/New_York on the session after the signal session).
+    * EndBoundary - AFTER the final intended run. Windows will not start a task
+      once the trigger's end boundary has passed.
 -->
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -44,7 +48,8 @@
     <Exec>
       <Command>powershell.exe</Command>
       <Arguments>-NoProfile -ExecutionPolicy Bypass -File "scripts\paper_cycle.ps1"</Arguments>
-      <WorkingDirectory>C:\Users\kidan\Qunt_Momentum001\quant-momentum</WorkingDirectory>
+      <!-- REQUIRED: set this to your own checkout before registering. -->
+      <WorkingDirectory>%QM_REPO%</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>

@@ -11,3 +11,5 @@ research/runs/
 .vscode/
 research/factor_log_demo.jsonl
 paper/demo/
+scripts/paper_task.local.xml
+scripts/paper_task.utf16.xml
