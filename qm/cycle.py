@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -95,6 +96,7 @@ class CycleResult:
     incidents: list[str]
     snapshot: dict[str, Any]
     reconciliation: dict[str, Any]
+    failed: bool = False
 
 
 def signal_digest(payload: dict[str, Any]) -> str:
@@ -120,6 +122,24 @@ def check_staleness(px: pd.DataFrame, now: pd.Timestamp | None = None) -> str | 
         return (f"prices end {last.date()}, {gap} business days before {now.date()}; "
                 f"limit is {MAX_STALE_BUSINESS_DAYS}")
     return None
+
+
+def quote_problems(px: pd.DataFrame, session: pd.Timestamp,
+                   required: Iterable[str]) -> dict[str, str]:
+    """Use raw bars, before feature filtering, ignoring all observations after the cut."""
+    names = sorted(set(required))
+    row = px.reindex(index=[session], columns=names).iloc[0]
+    invalid = row.index[~(np.isfinite(row) & (row > 0))]
+    problems = {}
+    for name in invalid:
+        last = None
+        if name in px:
+            prior = px.loc[px.index < session, name]
+            last = prior.where(np.isfinite(prior) & (prior > 0)).last_valid_index()
+        reason = ("no previous usable close" if last is None
+                  else f"last usable close {last.date()}")
+        problems[name] = f"{name}: expected a valid close for {session.date()}; {reason}"
+    return problems
 
 
 def target_weights(panel: pd.DataFrame, asof: pd.Timestamp, strategy: str,
@@ -269,7 +289,8 @@ def recover_interrupted(led: Ledger, broker: bk.Broker, version: str, cycle: str
 def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
               asof: pd.Timestamp, broker: bk.Broker,
               root: Any = None, now: pd.Timestamp | None = None,
-              require_closed_month: bool = True) -> CycleResult:
+              require_closed_month: bool = True,
+              required_names: Iterable[str] | None = None) -> CycleResult:
     """Run one cycle for one strategy. Writes the decision before acting on it."""
     if strategy not in STRATEGIES:
         raise ValueError(f"unknown strategy {strategy!r}; expected {sorted(STRATEGIES)}")
@@ -279,11 +300,21 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
         led.open_ledger(PAPER_RULES["starting_cash"], PAPER_RULES | {"strategy": strategy})
 
     incidents: list[str] = []
+    panel_dates = panel.index.get_level_values("date")
+    candidates = (panel.xs(asof, level="date").index if asof in panel_dates else [])
+    required = set(candidates if required_names is None else required_names)
+    issues = quote_problems(px, asof, required.union(led.positions().index))
+    if issues:
+        problems = list(issues.values())
+        led.append("incident", {"severity": "abort", "problem": "; ".join(problems),
+                                "expected_session": str(asof.date()),
+                                "symbols": sorted(issues)}, cycle=cycle)
+        return CycleResult(strategy, cycle, 0, 0, 0, problems, {}, {}, failed=True)
     stale = check_staleness(px, now)
     if stale:
         led.append("incident", {"severity": "abort", "problem": stale}, cycle=cycle)
         log.error("cycle %s aborted for %s: %s", cycle, strategy, stale)
-        return CycleResult(strategy, cycle, 0, 0, 0, [stale], {}, {})
+        return CycleResult(strategy, cycle, 0, 0, 0, [stale], {}, {}, failed=True)
 
     # The month must be over. A selection made before the final session closes is a
     # partial-month signal wearing a month-end label, which is what cycle 1 did.
@@ -294,12 +325,17 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
                                     "rule": "month-end session must have closed"},
                        cycle=cycle)
             log.error("cycle %s blocked for %s: %s", cycle, strategy, why)
-            return CycleResult(strategy, cycle, 0, 0, 0, [why], {}, {})
+            return CycleResult(strategy, cycle, 0, 0, 0, [why], {}, {}, failed=True)
         if session != asof.normalize():
             why = (f"selection date {asof.date()} is not the month's final session "
                    f"{session.date()}")
             led.append("incident", {"severity": "abort", "problem": why}, cycle=cycle)
-            return CycleResult(strategy, cycle, 0, 0, 0, [why], {}, {})
+            return CycleResult(strategy, cycle, 0, 0, 0, [why], {}, {}, failed=True)
+
+    if asof not in panel_dates:
+        why = f"no eligible signal rows for {asof.date()}"
+        led.append("incident", {"severity": "abort", "problem": why}, cycle=cycle)
+        return CycleResult(strategy, cycle, 0, 0, 0, [why], {}, {}, failed=True)
 
     # The execution window. Orders go in a fixed slot on the session AFTER the
     # signal session, so the signal uses only completed-month prices and execution
@@ -342,7 +378,7 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
             rec = reconcile(led.positions(), broker.positions())
             led.append("reconcile", rec, cycle=cycle)
             return CycleResult(strategy, cycle, 0, 0, len(recovered),
-                               [why] + incidents, snap, rec)
+                               [why] + incidents, snap, rec, failed=True)
 
     prices = px.loc[asof].dropna()
     targets = target_weights(panel, asof, strategy, PAPER_RULES["top_frac"])
@@ -350,7 +386,7 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
         problem = (f"only {len(targets)} names selected, below the "
                    f"{PAPER_RULES['min_names']} minimum")
         led.append("incident", {"severity": "abort", "problem": problem}, cycle=cycle)
-        return CycleResult(strategy, cycle, len(targets), 0, 0, [problem], {}, {})
+        return CycleResult(strategy, cycle, len(targets), 0, 0, [problem], {}, {}, failed=True)
 
     # The decision, written and flushed before any order exists.
     selection = {
@@ -447,7 +483,7 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
                                         "drift": drift}, cycle=cycle)
                 log.error("cycle %s blocked for %s: %s", cycle, strategy, msg)
                 return CycleResult(strategy, cycle, len(targets), 0, 0, incidents,
-                                   led.snapshot(prices), {})
+                                   led.snapshot(prices), {}, failed=True)
             msg += f"; proceeding on {len(excused)} explanation record(s)"
             incidents.append(msg)
             led.append("incident", {"severity": "alert", "problem": msg,
@@ -487,7 +523,7 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
                                           "difference in cash"}, cycle=cycle)
         targets = targets.drop(index=blocked)
         if not len(targets):
-            return CycleResult(strategy, cycle, 0, 0, 0, incidents, {}, {})
+            return CycleResult(strategy, cycle, 0, 0, 0, incidents, {}, {}, failed=True)
 
     investable = equity * (1.0 - PAPER_RULES["cash_buffer"])
     orders, notes = plan_orders(targets, prices, investable, held, version, cycle,
@@ -536,7 +572,7 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
                                     "reserved_for_open_orders": reserved}, cycle=cycle)
             log.error("cycle %s blocked for %s: %s", cycle, strategy, msg)
             return CycleResult(strategy, cycle, len(targets), 0, 0, incidents,
-                               led.snapshot(prices), {})
+                               led.snapshot(prices), {}, failed=True)
 
     for o in orders:
         led.append("order", {"ticker": o.ticker, "side": o.side, "qty": o.qty,
@@ -585,7 +621,7 @@ def run_cycle(strategy: str, panel: pd.DataFrame, px: pd.DataFrame,
         incidents += [f"ledger integrity: {p}" for p in problems]
 
     return CycleResult(strategy, cycle, len(targets), len(orders), len(fills),
-                       incidents, snap, rec)
+                       incidents, snap, rec, failed=bool(unfilled or rec["mismatched"] or problems))
 
 
 def prepare_panel(px: pd.DataFrame, members: pd.DataFrame) -> tuple[pd.DataFrame, pd.Timestamp]:

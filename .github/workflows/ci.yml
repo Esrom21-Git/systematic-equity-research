@@ -22,3 +22,16 @@ jobs:
       # Exercise the baseline gate, the other model kind and the after-tax table.
       - run: qm research --demo --no-save --model-kind ridge --tax-short 0.35 --tax-long 0.15
       - run: qm factor-lab --demo --no-log
+
+  windows-paper-rehearsal:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest -v tests/test_paper_faults.py

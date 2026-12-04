@@ -66,6 +66,13 @@ def ever_members(since: str | pd.Timestamp) -> list[str]:
     return sorted(s.loc[alive, "ticker"].unique())
 
 
+def members_on(session: pd.Timestamp) -> list[str]:
+    """Expected names independently of which symbols the price feed returned."""
+    s = membership_spells()
+    active = (s["start_date"] <= session) & (s["end_date"].isna() | (session < s["end_date"]))
+    return sorted(s.loc[active, "ticker"].unique())
+
+
 def membership_mask(dates: pd.DatetimeIndex, tickers: list[str]) -> pd.DataFrame:
     """Boolean frame (dates x tickers): True if the ticker was a member on that date."""
     s = membership_spells()
