@@ -483,3 +483,118 @@ def test_an_unreadable_open_orders_query_blocks_the_probe(tmp_path):
     assert any("could not confirm the account has no open orders" in f
                for f in r.findings)
     assert broker.submitted == []
+
+
+# -- cash must be accounted for across the whole probe, not just at the ends --
+#
+# Two windows where a movement could previously slip through unnoticed. Both are
+# modelled by letting the read that matters return the honest figure and moving
+# the money immediately afterwards, which is what a real adjustment landing
+# between two calls would look like.
+
+
+def _move_cash_after_preflight(monkeypatch, delta=-250.0):
+    """Money moves the instant the opening check returns, and not before.
+
+    Pinned to the function boundary rather than to a count of account() calls:
+    several code paths read cash, and arming on a call index made the test
+    depend on how many of them ran, which is not what is under test.
+    """
+    real = acc.preflight_account
+    fired = {"done": False}
+
+    def spy(led, brk, r, cycle, label=""):
+        stop = real(led, brk, r, cycle, label)
+        if not stop and not fired["done"]:
+            fired["done"] = True
+            brk.cash += delta
+        return stop
+
+    monkeypatch.setattr(acc, "preflight_account", spy)
+
+
+def _move_cash_before_baseline(monkeypatch, delta=-250.0):
+    """Money moves after the probe reconciles, just before the baseline is pinned."""
+    real = acc.record_confirmed_balance
+    fired = {"done": False}
+
+    def spy(led, brk, cycle, label="", reconciled=None, r=None):
+        if not fired["done"]:
+            fired["done"] = True
+            brk.cash += delta
+        return real(led, brk, cycle, label, reconciled=reconciled, r=r)
+
+    monkeypatch.setattr(acc, "record_confirmed_balance", spy)
+
+
+def test_cash_moved_after_the_opening_check_is_caught(monkeypatch, tmp_path):
+    """$250 leaves right after preflight verifies the opening cash.
+
+    The probe used to re-read cash for its own opening figure, so the withdrawal
+    was already baked in, the closing reconciliation balanced, and the movement
+    disappeared. The opening figure is now the one preflight verified.
+    """
+    broker = Recording()
+    _move_cash_after_preflight(monkeypatch)
+    assert _run_cli(monkeypatch, tmp_path, broker) == 2
+    assert broker.submitted == ["buy 1 SPY", "sell 1 SPY"], "no fractional order"
+
+
+def test_cash_moved_after_the_opening_check_is_reported_as_unexplained(
+        monkeypatch, tmp_path):
+    broker = Recording()
+    _move_cash_after_preflight(monkeypatch)
+    out = acc.acceptance_suite(broker, root=tmp_path, poll_attempts=2,
+                               poll_seconds=0)
+    assert out["whole-share"].status == "fail"
+    assert "fractional" not in out
+    assert any("is unexplained" in f for f in out["whole-share"].findings)
+    # The residual is cash SPENT beyond what the fills explain, so a withdrawal
+    # of 250 reads as +250: that much more left the account than can be accounted for.
+    assert out["whole-share"].detail["cash"]["unexplained_residual"] == pytest.approx(
+        250.0, abs=0.01)
+
+
+def test_cash_moved_before_the_baseline_is_saved_is_caught(monkeypatch, tmp_path):
+    """$250 leaves after the whole-share probe reconciles, before the pin.
+
+    The baseline used to be a fresh read, so the withdrawal was laundered
+    straight into it and the next run would have accepted it as given.
+    """
+    broker = Recording()
+    _move_cash_before_baseline(monkeypatch)
+    assert _run_cli(monkeypatch, tmp_path, broker) == 2
+    assert broker.submitted == ["buy 1 SPY", "sell 1 SPY"], "no fractional order"
+
+
+def test_no_baseline_is_pinned_when_cash_moves_before_the_pin(monkeypatch, tmp_path):
+    """The next run must not start from an unexplained number."""
+    broker = Recording()
+    _move_cash_before_baseline(monkeypatch)
+    out = acc.acceptance_suite(broker, root=tmp_path, poll_attempts=2,
+                               poll_seconds=0)
+    assert out["whole-share"].status == "fail"
+    assert "fractional" not in out
+    assert any("cash moved after the probe reconciled" in f
+               for f in out["whole-share"].findings)
+    assert out["whole-share"].detail["closing_balance_drift"]["drift"] == (
+        pytest.approx(-250.0, abs=0.01))
+
+    led = Ledger(acc.INTEGRATION_VERSION, root=tmp_path)
+    pinned = [s for s in led.read("snapshot") if "confirmed_balance" in s]
+    assert len(pinned) == 1, "only the first-run baseline; the bad one is not pinned"
+
+
+def test_the_clean_run_still_passes_and_pins_the_reconciled_closing(tmp_path):
+    """The guards must not fire on a correct run."""
+    broker = Recording()
+    out = acc.acceptance_suite(broker, root=tmp_path, poll_attempts=2,
+                               poll_seconds=0)
+    assert [r.status for r in out.values()] == ["pass", "pass"]
+    assert broker.submitted == ["buy 1 SPY", "sell 1 SPY",
+                                "buy 0.01 SPY", "sell 0.01 SPY"]
+    led = Ledger(acc.INTEGRATION_VERSION, root=tmp_path)
+    pinned = [s["confirmed_balance"] for s in led.read("snapshot")
+              if "confirmed_balance" in s]
+    assert pinned, "a clean run must pin a baseline"
+    assert pinned[-1] == pytest.approx(float(broker.account()["cash"]), abs=0.01)

@@ -326,18 +326,43 @@ def cash_flow_since(led: Ledger, after_seq: int) -> float:
 
 
 def record_confirmed_balance(led: Ledger, broker: bk.Broker, cycle: str,
-                             label: str = "") -> None:
-    """Pin the venue balance as the baseline the next run reconciles against."""
+                             label: str = "", reconciled: float | None = None,
+                             r: CheckResult | None = None) -> bool:
+    """Pin the closing cash that actually reconciled. Returns False to stop.
+
+    `reconciled` is the closing figure the probe's own arithmetic arrived at:
+    verified opening plus the fills and fees observed. Pinning a fresh read
+    instead would launder any movement between the final reconciliation and this
+    moment straight into the baseline, where the next run would accept it as
+    given. So the venue is asked once more and must still agree; if it does not,
+    nothing is pinned and the probe fails.
+    """
     try:
         cash = float(broker.account().get("cash"))
     except Exception as exc:  # noqa: BLE001
         log.warning("could not record a confirmed balance: %s", exc)
-        return
+        if r is not None:
+            r.fail(f"could not read the closing balance to pin: {exc}")
+        return False
+
+    if reconciled is not None and abs(cash - reconciled) > BALANCE_TOLERANCE:
+        if r is not None:
+            r.detail["closing_balance_drift"] = {
+                "reconciled": reconciled, "venue": cash,
+                "drift": cash - reconciled}
+            r.fail(f"cash moved after the probe reconciled: the run accounted for "
+                   f"{reconciled:,.2f} but the venue now reports {cash:,.2f}, a "
+                   f"difference of {cash - reconciled:,.2f}. No baseline was "
+                   f"saved; the next run must not start from an unexplained "
+                   f"number.")
+        return False
+    cash = reconciled if reconciled is not None else cash
     # Tagged with the probe it belongs to, so a reader of the ledger can tell
     # which run pinned the baseline rather than meeting an unlabelled snapshot.
     led.append("snapshot", {"confirmed_balance": cash, "probe": label,
-                            "note": "venue cash accepted as the baseline for the "
-                                    "next run's reconciliation"}, cycle=cycle)
+                            "note": "closing cash that reconciled, pinned as the "
+                                    "baseline for the next run"}, cycle=cycle)
+    return True
 
 
 def preflight_account(led: Ledger, broker: bk.Broker, r: CheckResult,
@@ -391,6 +416,7 @@ def preflight_account(led: Ledger, broker: bk.Broker, r: CheckResult,
                    cycle=cycle)
         r.note(f"no prior confirmed balance; pinning {venue_cash:,.2f} as the "
                f"baseline for the next run")
+        r.detail["verified_opening_cash"] = venue_cash
         return False
 
     expected = float(baseline["confirmed_balance"]) + cash_flow_since(
@@ -409,6 +435,7 @@ def preflight_account(led: Ledger, broker: bk.Broker, r: CheckResult,
         return True
     r.note(f"cash reconciles: {venue_cash:,.2f} against {expected:,.2f} expected, "
            f"drift {drift:,.4f}")
+    r.detail["verified_opening_cash"] = venue_cash
     return False
 
 
@@ -485,9 +512,16 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
         return r
 
     before_pos = float(broker.positions().get(ticker, 0.0))
-    before_cash = float(broker.account().get("cash", 0.0))
-    r.detail["before"] = {"position": before_pos, "cash": before_cash}
-    r.note(f"before: {before_pos:g} {ticker}, cash {before_cash:,.2f}")
+    # The opening cash is the figure preflight VERIFIED, not a fresh read. Reading
+    # again would silently absorb anything that moved in between: an adjustment
+    # landing right after the check would already be baked into the new number, so
+    # the closing reconciliation would balance and the movement would vanish.
+    before_cash = float(r.detail.get("verified_opening_cash",
+                                     broker.account().get("cash", 0.0)))
+    r.detail["before"] = {"position": before_pos, "cash": before_cash,
+                          "cash_source": "verified by preflight"}
+    r.note(f"before: {before_pos:g} {ticker}, cash {before_cash:,.2f} "
+           f"(carried from the opening check)")
 
     oid = client_order_id(INTEGRATION_VERSION, cycle, ticker, "buy")
     led.append("order", {"ticker": ticker, "side": "buy", "qty": qty,
@@ -619,7 +653,10 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
                              "cash_expected": expected, "cash_observed": observed,
                              "unexplained_residual": residual}, cycle=cycle)
     if r.status == "pass":
-        record_confirmed_balance(led, broker, cycle, label)
+        # final_cash was read during criterion 5 and already reconciled against
+        # the carried opening, so it is the figure to pin.
+        record_confirmed_balance(led, broker, cycle, label,
+                                 reconciled=final_cash, r=r)
     _record_snapshot(led, r, broker, cycle)
     return r
 
