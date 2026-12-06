@@ -179,6 +179,108 @@ def _resolve(broker: bk.Broker, oid: str, r: CheckResult,
     return found
 
 
+def unresolved_probe_orders(led: Ledger) -> list[dict]:
+    """Probe orders in the ledger with no fill recorded against them.
+
+    An order is unresolved when the quantity we have fills for is short of the
+    quantity we ordered. That is the state a crash leaves behind: the venue may
+    have the order, we do not have the outcome.
+    """
+    filled: dict[str, float] = {}
+    for f in led.read("fill"):
+        oid = f.get("client_order_id")
+        if oid:
+            filled[oid] = filled.get(oid, 0.0) + float(f["qty"])
+    out = []
+    for o in led.read("order"):
+        oid = o.get("client_order_id")
+        if oid and filled.get(oid, 0.0) + 1e-9 < float(o["qty"]):
+            out.append(o)
+    return out
+
+
+def resume_unresolved(led: Ledger, broker: bk.Broker, r: CheckResult,
+                      poll_attempts: int, poll_seconds: float) -> bool:
+    """Settle anything left over from a previous run before starting a new probe.
+
+    The failure this exists for: we submit, the process dies, and the venue fills
+    the order while we are down. Restarting without this would mint a new cycle id,
+    therefore a new client_order_id, and send a SECOND buy against a position we
+    already hold. So the original id is looked up instead, and nothing new is
+    submitted until the old order is accounted for.
+
+    Returns True when the caller must stop. Not knowing what happened is a stop:
+    guessing in either direction risks doubling the position or abandoning one.
+    """
+    leftovers = unresolved_probe_orders(led)
+    if not leftovers:
+        return False
+
+    r.note(f"{len(leftovers)} unresolved probe order(s) from a previous run; "
+           f"looking them up by their original client_order_id before anything "
+           f"new is submitted")
+    for order in leftovers:
+        oid = order["client_order_id"]
+        cycle = order.get("cycle")
+        ticker = order["ticker"]
+        found = _resolve(broker, oid, r, poll_attempts, poll_seconds)
+        if not found:
+            r.fail(f"cannot determine what happened to {order['side']} "
+                   f"{order['qty']:g} {ticker} (order {oid}): the venue returned "
+                   f"nothing for it. Resolve it by hand; no order was submitted.")
+            return True
+
+        status = str(found.get("status", "")).lower()
+        filled_qty = float(found.get("filled_qty") or 0)
+        price = float(found.get("filled_avg_price") or 0)
+        r.note(f"  {oid}: status={status} filled_qty={filled_qty:g}")
+
+        if status in IN_FLIGHT:
+            r.incomplete(
+                f"{order['side']} {order['qty']:g} {ticker} is still {status} at the "
+                f"venue. Nothing new submitted; rerun once it settles.")
+            return True
+
+        if filled_qty > 0 and price > 0:
+            led.append("fill", {"ticker": ticker, "side": order["side"],
+                                "qty": filled_qty, "price": price,
+                                "commission": 0.0, "client_order_id": oid,
+                                "note": "recovered on restart; filled while we were "
+                                        "down, never observed locally"}, cycle=cycle)
+            r.note(f"  recovered a fill of {filled_qty:g} {ticker} at {price:,.4f}")
+
+    # Anything recovered has to be unwound before the account is clean again.
+    held = led.positions()
+    for ticker, qty in held.items():
+        if abs(qty) < 1e-9:
+            continue
+        close_id = client_order_id(INTEGRATION_VERSION, "resume", ticker, "sell")
+        led.append("order", {"ticker": ticker, "side": "sell", "qty": float(qty),
+                             "client_order_id": close_id,
+                             "note": "unwinding a position recovered on restart"},
+                   cycle="resume")
+        broker.submit([bk.Order(ticker, "sell", float(qty), close_id)])
+        closed = _resolve(broker, close_id, r, poll_attempts, poll_seconds)
+        cq = float(closed.get("filled_qty") or 0)
+        cp = float(closed.get("filled_avg_price") or 0)
+        if cq > 0 and cp > 0:
+            led.append("fill", {"ticker": ticker, "side": "sell", "qty": cq,
+                                "price": cp, "commission": 0.0,
+                                "client_order_id": close_id,
+                                "note": "unwind of a recovered position"},
+                       cycle="resume")
+            r.note(f"  unwound the recovered {cq:g} {ticker}")
+        else:
+            r.fail(f"could not unwind the recovered {qty:g} {ticker}; close it by "
+                   f"hand before running anything else.")
+            return True
+
+    r.incomplete(
+        "a previous run left an unresolved order, which has now been recovered and "
+        "unwound. The probe itself did not complete in one run, so rerun it.")
+    return True
+
+
 def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
                      qty: float = DEFAULT_QTY,
                      root: Path = INTEGRATION_ROOT,
@@ -195,6 +297,13 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
     r.detail["label"] = label
     r.detail["cycle"] = cycle
 
+    # Settle any leftover probe order FIRST. Each run mints a cycle id from the
+    # clock, so a restart would otherwise create a new client_order_id and submit
+    # a second buy against a position the venue already filled.
+    if resume_unresolved(led, broker, r, poll_attempts, poll_seconds):
+        _record_snapshot(led, r, broker, cycle)
+        return r
+
     try:
         status = broker.asset_status([ticker])[ticker]
         r.detail["asset_status"] = {"tradable": status.tradable,
@@ -210,7 +319,12 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
     except Exception as exc:  # noqa: BLE001
         r.unverified.append(f"asset status unreadable: {exc}")
 
-    market_open = True
+    # The session must be CONFIRMED open before anything is submitted. Defaulting
+    # to open when the clock cannot be read is the dangerous way round: an order
+    # sent into a closed market is accepted and queued, then fills unattended at
+    # the next open, at a price nothing here ever saw. So an unreadable clock is
+    # treated exactly like a closed one, and no order is created at all.
+    market_open = False
     try:
         mkt = broker.market_status()
         market_open = bool(mkt.get("is_open"))
@@ -218,7 +332,20 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
         r.note("market is OPEN" if market_open else
                f"market is CLOSED; next open {mkt.get('next_open')}")
     except Exception as exc:  # noqa: BLE001
-        r.unverified.append(f"market status unreadable: {exc}")
+        r.detail["market"] = {"is_open": None, "error": str(exc)}
+        r.note(f"market status unreadable ({exc}); treating as closed")
+        r.unverified.append("market status, which could not be read")
+
+    if not market_open:
+        r.incomplete(
+            "the session is not confirmed open, so NO order was submitted. A queued "
+            "order would fill unattended at the next open. Rerun during a regular "
+            "session.")
+        r.unverified += ["fill semantics against a real fill",
+                         "position and cash reconciliation against the venue",
+                         "that the probe can be unwound and the balance restored"]
+        _record_snapshot(led, r, broker, cycle)
+        return r
 
     before_pos = float(broker.positions().get(ticker, 0.0))
     before_cash = float(broker.account().get("cash", 0.0))
@@ -258,6 +385,15 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
                             "price": price, "commission": 0.0,
                             "client_order_id": oid, "probe": label}, cycle=cycle)
         r.note(f"buy filled: {filled_qty:g} at {price:,.4f}")
+        if filled_qty + 1e-9 < qty:
+            # Only part of the probe filled. The account is still unwound below,
+            # using the CONFIRMED quantity rather than the requested one, but the
+            # probe did not do what it set out to do and must not read as a pass
+            # or let the next probe start on the strength of it.
+            r.incomplete(
+                f"only {filled_qty:g} of the requested {qty:g} {ticker} filled "
+                f"(order {found.get('status')}); unwinding the confirmed "
+                f"{filled_qty:g} only")
     else:
         why = ("the market is closed, so the probe is queued rather than filled"
                if not market_open else
@@ -334,7 +470,11 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
         else:
             r.note("no probe orders remain open")
     except Exception as exc:  # noqa: BLE001
-        r.unverified.append(f"could not confirm no probe orders remain open: {exc}")
+        # Not knowing is not the same as knowing there are none. A probe order
+        # left working would fill later, unattended, against a book this test
+        # has already declared flat.
+        r.fail(f"could not confirm whether probe orders remain open: {exc}. "
+               f"Check the venue by hand before running anything else.")
 
     led.append("reconcile", {"ticker": ticker, "probe": label,
                              "position_before": before_pos,
@@ -374,8 +514,12 @@ def acceptance_suite(broker: bk.Broker, whole_ticker: str = DEFAULT_PROBE,
     """
     out = {"whole-share": integration_test(broker, whole_ticker, 1.0, root=root,
                                            label="whole-share", **kw)}
-    if out["whole-share"].status == "fail":
-        log.error("skipping the fractional probe: the whole-share probe failed")
+    if out["whole-share"].status != "pass":
+        # Incomplete is not a pass. A whole-share probe that never filled, or
+        # filled only partly, has not established that the path works, so the
+        # fractional probe would be testing on an unverified foundation.
+        log.error("skipping the fractional probe: the whole-share probe was %s",
+                  out["whole-share"].status)
         return out
     out["fractional"] = integration_test(broker, fractional_ticker, fractional_qty,
                                          root=root, label="fractional", **kw)
