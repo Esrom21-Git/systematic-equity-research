@@ -294,7 +294,7 @@ def audit_timing(report: AuditReport, px: pd.DataFrame) -> None:
 
 def audit_missing_returns(report: AuditReport, px: pd.DataFrame) -> None:
     """A missing price must stay NaN. Treating it as a zero return invents performance."""
-    rets = px.pct_change()
+    rets = px.pct_change(fill_method=None)
     report.stats["price_cells"] = int(px.size)
     report.stats["missing_price_cells"] = int(px.isna().sum().sum())
     report.stats["missing_share"] = round(float(px.isna().mean().mean()), 4)

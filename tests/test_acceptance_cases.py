@@ -414,3 +414,72 @@ def test_cli_exits_two_when_the_read_only_check_itself_fails(monkeypatch, tmp_pa
     broker = AllOpenOrdersQueriesFail()
     assert _run_cli(monkeypatch, tmp_path, broker) == 2
     assert broker.submitted == [], "nothing may be submitted after a failed check"
+
+
+# -- the account must be quiet and explained before a probe -------------------
+
+
+class HasOpenOrders(Recording):
+    """Someone else's order is already working on the account."""
+
+    def open_orders(self):
+        return [{"client_order_id": "not-ours", "ticker": "AAPL", "side": "buy",
+                 "qty": 10.0, "notional": 2000.0, "status": "new"}]
+
+
+def test_cli_refuses_to_probe_while_any_order_is_open(monkeypatch, tmp_path):
+    """Not just our orders. Anything working can fill during the probe and move
+    the book underneath it, making every later reconciliation quietly wrong."""
+    broker = HasOpenOrders()
+    assert _run_cli(monkeypatch, tmp_path, broker) == 2
+    assert broker.submitted == [], "nothing may be submitted with orders open"
+
+
+def test_cli_refuses_when_cash_cannot_be_explained(monkeypatch, tmp_path):
+    """Second run against a balance the ledger cannot account for.
+
+    The first run pins a baseline. Money then moves for a reason the ledger never
+    saw, so the second run must stop rather than measure against a baseline it
+    does not understand.
+    """
+    broker = Recording()
+    assert _run_cli(monkeypatch, tmp_path, broker) == 0, "first run pins a baseline"
+    submitted_after_first = list(broker.submitted)
+
+    broker.cash -= 250.0          # an unexplained withdrawal between runs
+
+    assert _run_cli(monkeypatch, tmp_path, broker) == 2
+    assert broker.submitted == submitted_after_first, (
+        "the second run must submit nothing")
+
+    led = Ledger(acc.INTEGRATION_VERSION, root=tmp_path / "paper" / "integration")
+    assert any("confirmed_balance" in s for s in led.read("snapshot"))
+
+
+def test_a_clean_second_run_reconciles_against_the_pinned_balance(tmp_path):
+    """The baseline must account for the probe's own fills and fees, not just
+    the opening number, or every run after the first would look unexplained."""
+    broker = Recording()
+    first = acc.acceptance_suite(broker, root=tmp_path, poll_attempts=2,
+                                 poll_seconds=0)
+    assert all(v.status == "pass" for v in first.values())
+
+    second = acc.integration_test(broker, root=tmp_path, poll_attempts=2,
+                                  poll_seconds=0)
+    assert second.status == "pass", second.findings
+    check = second.detail["balance_check"]
+    assert abs(check["drift"]) <= acc.BALANCE_TOLERANCE
+    assert any("cash reconciles" in f for f in second.findings)
+
+
+def test_an_unreadable_open_orders_query_blocks_the_probe(tmp_path):
+    """A check that cannot be performed counts as a failure."""
+    broker = AllOpenOrdersQueriesFail()
+    r = acc.CheckResult()
+    led = Ledger(acc.INTEGRATION_VERSION, root=tmp_path)
+    led.open_ledger(0.0, {"purpose": "test"})
+    assert acc.preflight_account(led, broker, r, "c1") is True
+    assert r.status == "fail"
+    assert any("could not confirm the account has no open orders" in f
+               for f in r.findings)
+    assert broker.submitted == []

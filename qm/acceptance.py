@@ -50,6 +50,8 @@ POLL_SECONDS = 2.0
 POLL_ATTEMPTS = 15
 # Cash should reconcile to the fills; anything beyond this needs explaining.
 CASH_TOLERANCE = 0.01
+# The same tolerance applied to the account balance between runs.
+BALANCE_TOLERANCE = 0.01
 # Alpaca statuses that mean the order is done, one way or another.
 TERMINAL = {"filled", "canceled", "cancelled", "rejected", "expired", "done_for_day"}
 # pending_cancel is NOT terminal: the venue may still fill it.
@@ -301,6 +303,115 @@ def reconcile_on_restart(led: Ledger, broker: bk.Broker, r: CheckResult,
     return stop
 
 
+def last_confirmed_balance(led: Ledger) -> dict | None:
+    """The most recent venue cash balance this probe recorded and trusted."""
+    confirmed = [s for s in led.read("snapshot") if "confirmed_balance" in s]
+    return confirmed[-1] if confirmed else None
+
+
+def cash_flow_since(led: Ledger, after_seq: int) -> float:
+    """Net cash the ledger says moved after `after_seq`, from fills and fees.
+
+    Signed from the account's point of view: a buy is money out, a sell money in,
+    and commission is always a cost.
+    """
+    total = 0.0
+    for f in led.read("fill"):
+        if int(f.get("seq", 0)) <= after_seq:
+            continue
+        sign = -1.0 if f["side"] == "buy" else 1.0
+        total += sign * float(f["qty"]) * float(f["price"])
+        total -= float(f.get("commission", 0.0) or 0.0)
+    return total
+
+
+def record_confirmed_balance(led: Ledger, broker: bk.Broker, cycle: str,
+                             label: str = "") -> None:
+    """Pin the venue balance as the baseline the next run reconciles against."""
+    try:
+        cash = float(broker.account().get("cash"))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not record a confirmed balance: %s", exc)
+        return
+    # Tagged with the probe it belongs to, so a reader of the ledger can tell
+    # which run pinned the baseline rather than meeting an unlabelled snapshot.
+    led.append("snapshot", {"confirmed_balance": cash, "probe": label,
+                            "note": "venue cash accepted as the baseline for the "
+                                    "next run's reconciliation"}, cycle=cycle)
+
+
+def preflight_account(led: Ledger, broker: bk.Broker, r: CheckResult,
+                      cycle: str, label: str = "") -> bool:
+    """Account must be quiet and explained before a new probe. Returns True to stop.
+
+    Two conditions, both checked against the venue and both hard:
+
+    * **No open orders at all.** Not just ours. Anything working on the dedicated
+      paper account can fill during the probe and move the position and cash
+      underneath it, which would make every reconciliation that follows wrong
+      without being obviously wrong.
+    * **Cash explained.** The venue balance must equal the last balance this probe
+      confirmed, plus the fills and fees recorded since. A difference means money
+      moved for a reason the ledger cannot account for, and the probe would be
+      measuring against a baseline it does not understand.
+
+    Nothing is submitted when either fails, and a check that cannot be performed
+    counts as a failure: not knowing is not the same as being clear.
+    """
+    try:
+        open_orders = broker.open_orders()
+    except Exception as exc:  # noqa: BLE001
+        r.fail(f"could not confirm the account has no open orders: {exc}. "
+               f"Nothing was submitted.")
+        return True
+    if open_orders:
+        r.detail["pre_existing_open_orders"] = open_orders
+        shown = [(o.get("side"), o.get("qty"), o.get("ticker"), o.get("status"))
+                 for o in open_orders[:5]]
+        r.fail(f"{len(open_orders)} order(s) already open on the paper account: "
+               f"{shown}. They could fill during the probe and move the book "
+               f"underneath it. Clear them first; nothing was submitted.")
+        return True
+    r.note("no orders are open on the account")
+
+    try:
+        venue_cash = float(broker.account().get("cash"))
+    except Exception as exc:  # noqa: BLE001
+        r.fail(f"could not read the account balance to reconcile: {exc}. "
+               f"Nothing was submitted.")
+        return True
+
+    baseline = last_confirmed_balance(led)
+    if baseline is None:
+        # Nothing to compare against yet. Pin this balance so the next run has a
+        # baseline, and say so rather than implying a check happened.
+        led.append("snapshot", {"confirmed_balance": venue_cash, "probe": label,
+                                "note": "first run; no prior balance to reconcile "
+                                        "against, so this one becomes the baseline"},
+                   cycle=cycle)
+        r.note(f"no prior confirmed balance; pinning {venue_cash:,.2f} as the "
+               f"baseline for the next run")
+        return False
+
+    expected = float(baseline["confirmed_balance"]) + cash_flow_since(
+        led, int(baseline.get("seq", 0)))
+    drift = venue_cash - expected
+    r.detail["balance_check"] = {
+        "last_confirmed": float(baseline["confirmed_balance"]),
+        "fills_and_fees_since": expected - float(baseline["confirmed_balance"]),
+        "expected": expected, "venue": venue_cash, "drift": drift,
+    }
+    if abs(drift) > BALANCE_TOLERANCE:
+        r.fail(f"account cash is {venue_cash:,.2f} but the ledger explains only "
+               f"{expected:,.2f} (last confirmed {float(baseline['confirmed_balance']):,.2f} "
+               f"plus {expected - float(baseline['confirmed_balance']):,.2f} of fills "
+               f"and fees); {drift:,.2f} is unexplained. Nothing was submitted.")
+        return True
+    r.note(f"cash reconciles: {venue_cash:,.2f} against {expected:,.2f} expected, "
+           f"drift {drift:,.4f}")
+    return False
+
+
 def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
                      qty: float = DEFAULT_QTY,
                      root: Path = INTEGRATION_ROOT,
@@ -365,6 +476,11 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
         r.unverified += ["fill semantics against a real fill",
                          "position and cash reconciliation against the venue",
                          "that the probe can be unwound and the balance restored"]
+        _record_snapshot(led, r, broker, cycle)
+        return r
+
+    # The account must be quiet and explained before anything is submitted.
+    if preflight_account(led, broker, r, cycle, label):
         _record_snapshot(led, r, broker, cycle)
         return r
 
@@ -502,6 +618,8 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
                              "position_after": final_pos,
                              "cash_expected": expected, "cash_observed": observed,
                              "unexplained_residual": residual}, cycle=cycle)
+    if r.status == "pass":
+        record_confirmed_balance(led, broker, cycle, label)
     _record_snapshot(led, r, broker, cycle)
     return r
 
