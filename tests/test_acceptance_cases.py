@@ -148,11 +148,13 @@ class FillsWhileDown(Recording):
         return bk.SimBroker.submit(self, orders)
 
 
-def test_restart_looks_up_the_original_order_and_sends_no_second_buy(tmp_path):
+def test_restart_records_the_fill_but_never_trades(tmp_path):
     """The crash case: we submit, we die, the venue fills while we are down.
 
-    On restart the original client_order_id must be looked up and the fill
-    recovered. Minting a new cycle id and submitting again would buy twice.
+    On restart the original client_order_id is looked up and the fill recorded,
+    but NOTHING is submitted -- not a second buy, and not an unwind. A restart is
+    when our picture of the account is least reliable, and trading to correct it
+    unattended turns a recoverable gap into a real position.
     """
     broker = FillsWhileDown()
 
@@ -163,57 +165,71 @@ def test_restart_looks_up_the_original_order_and_sends_no_second_buy(tmp_path):
     led = Ledger(acc.INTEGRATION_VERSION, root=tmp_path)
     assert led.read("fill") == [], "nothing was observed locally"
 
-    # The venue fills it while the process is down.
-    broker.settle()
+    broker.settle()                      # the venue fills while we are down
     assert broker.positions().get("SPY") == pytest.approx(1.0)
 
-    # Restart. From here the simulator fills normally so the unwind can complete.
-    broker.submit = broker.submit_settling
     second = acc.integration_test(broker, root=tmp_path, poll_attempts=2,
                                   poll_seconds=0)
 
-    buys = [o for o in broker.submitted if o.startswith("buy")]
-    assert buys == ["buy 1 SPY"], f"a second buy was sent: {broker.submitted}"
-    assert any("looking them up by their original client_order_id" in f
-               for f in second.findings)
-    assert any("recovered a fill" in f for f in second.findings)
-    assert second.status == "incomplete", "a recovered run is not a clean pass"
-    assert broker.positions().get("SPY", 0.0) == pytest.approx(0.0), (
-        "the recovered position must be unwound")
+    assert broker.submitted == ["buy 1 SPY"], (
+        f"restart must submit nothing at all, got {broker.submitted}")
+    assert second.status == "incomplete"
+    assert any("recorded it from the venue" in f for f in second.findings)
+    assert any("close it by hand" in f for f in second.findings)
+    # The ledger now tells the truth about the position, and still holds it.
+    assert led.positions().get("SPY") == pytest.approx(1.0)
+    assert broker.positions().get("SPY") == pytest.approx(1.0)
     assert led.verify() == []
 
 
-class LookupBlind(Recording):
-    """Submitted, then the venue will not say what happened to it."""
-
-    def __init__(self, **kw):
-        super().__init__(**kw)
-        self.blind = False
-
-    def submit(self, orders):
-        for o in orders:
-            self.submitted.append(f"{o.side} {o.qty:g} {o.ticker}")
-            self._accepted[o.client_order_id] = {
-                "ticker": o.ticker, "side": o.side, "filled_qty": 0.0,
-                "filled_avg_price": 0.0, "status": "new"}
-        return []
-
-    def lookup_orders(self, client_order_ids):
-        return {} if self.blind else super().lookup_orders(client_order_ids)
-
-
-def test_restart_stops_when_it_cannot_verify_what_happened(tmp_path):
-    """Not knowing is a stop. Guessing risks doubling or abandoning a position."""
-    broker = LookupBlind()
+def test_a_held_position_blocks_the_probe_until_a_human_clears_it(tmp_path):
+    """Read-only recovery cannot flatten the book, so it must refuse to trade on."""
+    broker = FillsWhileDown()
     acc.integration_test(broker, root=tmp_path, poll_attempts=2, poll_seconds=0)
-    assert broker.submitted == ["buy 1 SPY"]
+    broker.settle()
+    acc.integration_test(broker, root=tmp_path, poll_attempts=2, poll_seconds=0)
 
-    broker.blind = True
-    second = acc.integration_test(broker, root=tmp_path, poll_attempts=2,
-                                  poll_seconds=0)
-    assert second.status == "fail"
-    assert any("cannot determine what happened" in f for f in second.findings)
-    assert broker.submitted == ["buy 1 SPY"], "nothing new may be submitted"
+    third = acc.integration_test(broker, root=tmp_path, poll_attempts=2,
+                                 poll_seconds=0)
+    assert broker.submitted == ["buy 1 SPY"], "still nothing new"
+    assert third.status == "incomplete"
+    assert any("not flat" in f for f in third.findings)
+    assert third.detail["held_on_restart"] == {"SPY": pytest.approx(1.0)}
+
+
+def test_a_cancelled_partial_already_unwound_stays_flat(tmp_path):
+    """Short forever, but settled. The restart must not re-trade it."""
+    broker = PartialThenCancel()
+    acc.integration_test(broker, root=tmp_path, poll_attempts=2, poll_seconds=0)
+    assert broker.submitted == ["buy 1 SPY", "sell 0.4 SPY"]
+    led = Ledger(acc.INTEGRATION_VERSION, root=tmp_path)
+    assert led.positions().empty, "the partial was already unwound"
+
+    before = list(broker.submitted)
+    r = acc.CheckResult()
+    stop = acc.reconcile_on_restart(led, broker, r, poll_attempts=2, poll_seconds=0)
+    assert broker.submitted == before, "a settled partial must not be re-traded"
+    assert stop is False, "nothing is unresolved, so the probe may proceed"
+    assert any("matches the ledger; settled" in f for f in r.findings)
+    assert broker.positions().get("SPY", 0.0) == pytest.approx(0.0)
+
+
+def test_restart_stops_when_the_ledger_and_venue_disagree(tmp_path):
+    """One of the two records is wrong, and acting before knowing which doubles."""
+    broker = Recording()
+    led = Ledger(acc.INTEGRATION_VERSION, root=tmp_path)
+    led.open_ledger(0.0, {"purpose": "test"})
+    led.append("order", {"ticker": "SPY", "side": "buy", "qty": 1.0,
+                         "client_order_id": "ghost"}, cycle="c1")
+    led.append("fill", {"ticker": "SPY", "side": "buy", "qty": 1.0, "price": 500.0,
+                        "client_order_id": "ghost"}, cycle="c1")
+
+    r = acc.CheckResult()
+    stop = acc.reconcile_on_restart(led, broker, r, poll_attempts=1, poll_seconds=0)
+    assert stop is True
+    assert r.status == "fail"
+    assert any("disagree on 1 position" in f for f in r.findings)
+    assert broker.submitted == [], "nothing may be submitted on a mismatch"
 
 
 # -- case 2: a partial fill is not a pass -------------------------------------
@@ -257,8 +273,17 @@ def test_partial_fill_unwinds_only_the_confirmed_quantity(tmp_path):
 
 
 class OpenOrdersQueryFails(Recording):
+    """The read-only check succeeds; the probe's final check is what errors.
+
+    Failing every call would stop the run before anything is submitted, which is
+    a different scenario. The case under test is a run that submitted, filled and
+    unwound, and then could not confirm nothing was left working.
+    """
+
     def open_orders(self):
-        raise ConnectionError("open-orders query failed")
+        if self.submitted:          # the probe has started
+            raise ConnectionError("open-orders query failed")
+        return super().open_orders()
 
 
 def test_unverifiable_open_orders_check_fails_rather_than_passing(tmp_path):
@@ -288,3 +313,104 @@ def test_only_a_pass_starts_the_fractional_probe(tmp_path):
     assert acc.acceptance_suite(ClosedMarket(), root=tmp_path / "b",
                                 poll_attempts=2,
                                 poll_seconds=0).keys() == {"whole-share"}
+
+
+# -- the same cases, driven through the CLI -----------------------------------
+#
+# The checks above exercise qm.acceptance directly. These drive `qm broker-test`
+# itself, so the exit code a scheduler or a human would actually see is the thing
+# under test, not an internal status enum.
+
+
+def _cli_args(**kw):
+    import argparse
+    base = {"ticker": "SPY", "qty": 1.0, "fractional_qty": 0.01, "yes": True}
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def _run_cli(monkeypatch, tmp_path, broker):
+    """Run cmd_broker_test against `broker`, returning its exit code."""
+    from qm import cli
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_require_alpaca", lambda: broker)
+    try:
+        cli.cmd_broker_test(_cli_args())
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 1
+    return 0
+
+
+def test_cli_exits_zero_on_a_clean_run(monkeypatch, tmp_path):
+    broker = Recording()
+    assert _run_cli(monkeypatch, tmp_path, broker) == 0
+    assert broker.submitted == ["buy 1 SPY", "sell 1 SPY",
+                                "buy 0.01 SPY", "sell 0.01 SPY"]
+    assert broker.positions().get("SPY", 0.0) == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("cls,why", [(ClosedMarket, "market closed"),
+                                     (ClockUnavailable, "clock unreadable")])
+def test_cli_exits_three_and_submits_nothing_when_not_confirmed_open(
+        cls, why, monkeypatch, tmp_path):
+    broker = cls()
+    assert _run_cli(monkeypatch, tmp_path, broker) == 3, why
+    assert broker.submitted == [], f"{why}: nothing may reach the venue"
+
+
+def test_cli_exits_three_on_a_buy_that_never_fills(monkeypatch, tmp_path):
+    broker = PendingForever()
+    assert _run_cli(monkeypatch, tmp_path, broker) == 3
+    assert broker.submitted == ["buy 1 SPY"], "no duplicate, no fractional"
+
+
+def test_cli_exits_three_on_a_cancelled_partial_fill(monkeypatch, tmp_path):
+    broker = PartialThenCancel()
+    assert _run_cli(monkeypatch, tmp_path, broker) == 3
+    assert broker.submitted == ["buy 1 SPY", "sell 0.4 SPY"], (
+        "unwind the confirmed 0.4 only, and never start the fractional probe")
+    assert broker.positions().get("SPY", 0.0) == pytest.approx(0.0)
+
+
+def test_cli_exits_two_when_open_orders_cannot_be_checked(monkeypatch, tmp_path):
+    broker = OpenOrdersQueryFails()
+    assert _run_cli(monkeypatch, tmp_path, broker) == 2, (
+        "not knowing is a failure, not a pass")
+    assert broker.submitted == ["buy 1 SPY", "sell 1 SPY"]
+
+
+def test_cli_restart_shares_one_ledger_and_submits_nothing(monkeypatch, tmp_path):
+    """Two CLI runs, same integration ledger, venue fills in between.
+
+    This is the supervised-probe scenario: a clean checkout, one ledger across
+    restarts. The second run must reconcile read-only and submit nothing.
+    """
+    broker = FillsWhileDown()
+    assert _run_cli(monkeypatch, tmp_path, broker) == 3
+    assert broker.submitted == ["buy 1 SPY"]
+
+    broker.settle()
+    assert _run_cli(monkeypatch, tmp_path, broker) == 3
+    assert broker.submitted == ["buy 1 SPY"], "the restart must not trade"
+
+    led = Ledger(acc.INTEGRATION_VERSION,
+                 root=tmp_path / "paper" / "integration")
+    assert led.positions().get("SPY") == pytest.approx(1.0), (
+        "the ledger records the truth, and leaves the position for a human")
+    assert led.verify() == []
+
+
+class AllOpenOrdersQueriesFail(Recording):
+    def open_orders(self):
+        raise ConnectionError("open-orders query failed")
+
+
+def test_cli_exits_two_when_the_read_only_check_itself_fails(monkeypatch, tmp_path):
+    """A refusal before submission still has to use the documented mapping.
+
+    SystemExit with a string yields exit code 1, which a scheduler reads as an
+    unexpected crash rather than a deliberate refusal.
+    """
+    broker = AllOpenOrdersQueriesFail()
+    assert _run_cli(monkeypatch, tmp_path, broker) == 2
+    assert broker.submitted == [], "nothing may be submitted after a failed check"

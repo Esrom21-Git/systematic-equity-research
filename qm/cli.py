@@ -478,7 +478,12 @@ def cmd_broker_test(a: argparse.Namespace) -> None:
     read = acc.read_only_check(broker)
     _show(read, "read-only check")
     if not read.passed:
-        raise SystemExit("read-only checks must pass before submitting anything")
+        # Exit 2, not a bare string. SystemExit("...") yields exit code 1, which
+        # is outside the documented mapping (0 pass / 2 fail / 3 incomplete) and
+        # would read to a scheduler as an unexpected crash rather than a refusal.
+        print("Read-only checks must pass before anything is submitted. "
+              "Nothing was sent.")
+        raise SystemExit(2)
     if not a.yes:
         raise SystemExit(
             f"This submits real paper orders: {a.qty:g} {a.ticker} whole-share "

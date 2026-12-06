@@ -179,106 +179,126 @@ def _resolve(broker: bk.Broker, oid: str, r: CheckResult,
     return found
 
 
-def unresolved_probe_orders(led: Ledger) -> list[dict]:
-    """Probe orders in the ledger with no fill recorded against them.
-
-    An order is unresolved when the quantity we have fills for is short of the
-    quantity we ordered. That is the state a crash leaves behind: the venue may
-    have the order, we do not have the outcome.
-    """
-    filled: dict[str, float] = {}
+def recorded_fills(led: Ledger) -> dict[str, float]:
+    """Filled quantity per client_order_id, as our ledger has it."""
+    out: dict[str, float] = {}
     for f in led.read("fill"):
         oid = f.get("client_order_id")
         if oid:
-            filled[oid] = filled.get(oid, 0.0) + float(f["qty"])
-    out = []
-    for o in led.read("order"):
-        oid = o.get("client_order_id")
-        if oid and filled.get(oid, 0.0) + 1e-9 < float(o["qty"]):
-            out.append(o)
+            out[oid] = out.get(oid, 0.0) + float(f["qty"])
     return out
 
 
-def resume_unresolved(led: Ledger, broker: bk.Broker, r: CheckResult,
-                      poll_attempts: int, poll_seconds: float) -> bool:
-    """Settle anything left over from a previous run before starting a new probe.
+def unresolved_probe_orders(led: Ledger) -> list[dict]:
+    """Probe orders whose recorded fills fall short of the quantity ordered.
 
-    The failure this exists for: we submit, the process dies, and the venue fills
-    the order while we are down. Restarting without this would mint a new cycle id,
-    therefore a new client_order_id, and send a SECOND buy against a position we
-    already hold. So the original id is looked up instead, and nothing new is
-    submitted until the old order is accounted for.
-
-    Returns True when the caller must stop. Not knowing what happened is a stop:
-    guessing in either direction risks doubling the position or abandoning one.
+    Short does not yet mean unresolved: an order the venue cancelled after a
+    partial fill is short forever, and is perfectly settled. Only the venue can
+    say which, so this returns candidates to ask about, not conclusions.
     """
-    leftovers = unresolved_probe_orders(led)
-    if not leftovers:
-        return False
+    filled = recorded_fills(led)
+    return [o for o in led.read("order")
+            if o.get("client_order_id")
+            and filled.get(o["client_order_id"], 0.0) + 1e-9 < float(o["qty"])]
 
-    r.note(f"{len(leftovers)} unresolved probe order(s) from a previous run; "
-           f"looking them up by their original client_order_id before anything "
-           f"new is submitted")
-    for order in leftovers:
+
+def reconcile_on_restart(led: Ledger, broker: bk.Broker, r: CheckResult,
+                         poll_attempts: int, poll_seconds: float) -> bool:
+    """Settle the books against the venue after a restart. READ-ONLY.
+
+    This never submits an order. Not a buy, not an unwind, nothing. A restart is
+    exactly the moment when our picture of the account is least reliable, and
+    trading to "correct" it unattended can turn a recoverable gap into a real
+    position. So it looks the original orders up by their own client_order_id,
+    compares fills, cash and positions against the ledger, and stops if anything
+    is unresolved, leaving the decision to a human.
+
+    Returns True when the caller must stop.
+    """
+    stop = False
+    ours = recorded_fills(led)
+
+    for order in unresolved_probe_orders(led):
         oid = order["client_order_id"]
-        cycle = order.get("cycle")
-        ticker = order["ticker"]
+        ticker, side = order["ticker"], order["side"]
+        mine = ours.get(oid, 0.0)
         found = _resolve(broker, oid, r, poll_attempts, poll_seconds)
+
         if not found:
-            r.fail(f"cannot determine what happened to {order['side']} "
-                   f"{order['qty']:g} {ticker} (order {oid}): the venue returned "
-                   f"nothing for it. Resolve it by hand; no order was submitted.")
-            return True
+            r.fail(f"cannot determine what happened to {side} {order['qty']:g} "
+                   f"{ticker} (order {oid}): the venue returned nothing. Resolve it "
+                   f"by hand. Nothing was submitted.")
+            stop = True
+            continue
 
         status = str(found.get("status", "")).lower()
-        filled_qty = float(found.get("filled_qty") or 0)
+        venue_filled = float(found.get("filled_qty") or 0)
         price = float(found.get("filled_avg_price") or 0)
-        r.note(f"  {oid}: status={status} filled_qty={filled_qty:g}")
 
         if status in IN_FLIGHT:
+            r.incomplete(f"{side} {order['qty']:g} {ticker} is still {status} at the "
+                         f"venue. Nothing submitted; rerun once it settles.")
+            stop = True
+        elif venue_filled > mine + 1e-9:
+            # The venue filled more than we recorded: our ledger was behind, almost
+            # always because the process died between submission and the fill. The
+            # ledger is corrected so it tells the truth, and then we stop, because
+            # the account now holds something this probe did not account for.
+            led.append("fill", {
+                "ticker": ticker, "side": side, "qty": venue_filled - mine,
+                "price": price, "commission": 0.0, "client_order_id": oid,
+                "note": "recorded on restart from the venue; read-only reconcile, "
+                        "no order was submitted"}, cycle=order.get("cycle"))
             r.incomplete(
-                f"{order['side']} {order['qty']:g} {ticker} is still {status} at the "
-                f"venue. Nothing new submitted; rerun once it settles.")
-            return True
-
-        if filled_qty > 0 and price > 0:
-            led.append("fill", {"ticker": ticker, "side": order["side"],
-                                "qty": filled_qty, "price": price,
-                                "commission": 0.0, "client_order_id": oid,
-                                "note": "recovered on restart; filled while we were "
-                                        "down, never observed locally"}, cycle=cycle)
-            r.note(f"  recovered a fill of {filled_qty:g} {ticker} at {price:,.4f}")
-
-    # Anything recovered has to be unwound before the account is clean again.
-    held = led.positions()
-    for ticker, qty in held.items():
-        if abs(qty) < 1e-9:
-            continue
-        close_id = client_order_id(INTEGRATION_VERSION, "resume", ticker, "sell")
-        led.append("order", {"ticker": ticker, "side": "sell", "qty": float(qty),
-                             "client_order_id": close_id,
-                             "note": "unwinding a position recovered on restart"},
-                   cycle="resume")
-        broker.submit([bk.Order(ticker, "sell", float(qty), close_id)])
-        closed = _resolve(broker, close_id, r, poll_attempts, poll_seconds)
-        cq = float(closed.get("filled_qty") or 0)
-        cp = float(closed.get("filled_avg_price") or 0)
-        if cq > 0 and cp > 0:
-            led.append("fill", {"ticker": ticker, "side": "sell", "qty": cq,
-                                "price": cp, "commission": 0.0,
-                                "client_order_id": close_id,
-                                "note": "unwind of a recovered position"},
-                       cycle="resume")
-            r.note(f"  unwound the recovered {cq:g} {ticker}")
+                f"the ledger was missing {venue_filled - mine:g} {ticker} of {side} "
+                f"from order {oid}; recorded it from the venue. The position is NOT "
+                f"unwound here: close it by hand, then rerun.")
+            stop = True
         else:
-            r.fail(f"could not unwind the recovered {qty:g} {ticker}; close it by "
-                   f"hand before running anything else.")
-            return True
+            r.note(f"order {oid}: {status} at the venue, filled {venue_filled:g}, "
+                   f"which matches the ledger; settled")
 
-    r.incomplete(
-        "a previous run left an unresolved order, which has now been recovered and "
-        "unwound. The probe itself did not complete in one run, so rerun it.")
-    return True
+    # Positions must agree. A difference means one of the two records is wrong,
+    # and acting on either before knowing which is how a position gets doubled.
+    try:
+        venue_pos = broker.positions()
+    except Exception as exc:  # noqa: BLE001
+        r.fail(f"could not read positions to reconcile against: {exc}")
+        return True
+    ledger_pos = led.positions()
+    names = set(venue_pos.index) | set(ledger_pos.index)
+    diffs = {n: (float(ledger_pos.get(n, 0.0)), float(venue_pos.get(n, 0.0)))
+             for n in names
+             if abs(float(ledger_pos.get(n, 0.0))
+                    - float(venue_pos.get(n, 0.0))) > 1e-9}
+    if diffs:
+        r.detail["position_mismatch"] = diffs
+        r.fail(f"ledger and venue disagree on {len(diffs)} position(s): "
+               f"{ {k: f'ledger {a:g} vs venue {b:g}' for k, (a, b) in diffs.items()} }. "
+               f"Nothing submitted.")
+        stop = True
+
+    # The probe must start from a flat book. Anything held is a leftover that a
+    # human has to close, since this function will not trade.
+    held = {k: float(v) for k, v in ledger_pos.items() if abs(float(v)) > 1e-9}
+    if held:
+        r.detail["held_on_restart"] = held
+        r.incomplete(f"the probe book is not flat: {held}. Close these by hand "
+                     f"before running the probe again; restart recovery is "
+                     f"read-only and will not trade.")
+        stop = True
+
+    # Cash is reported rather than enforced: the integration ledger opens at zero,
+    # so only the movement is comparable, not the level.
+    try:
+        r.detail["cash_on_restart"] = {
+            "venue": float(broker.account().get("cash", float("nan"))),
+            "ledger_net_from_fills": float(led.cash()),
+        }
+    except Exception as exc:  # noqa: BLE001
+        r.unverified.append(f"venue cash unreadable during reconcile: {exc}")
+
+    return stop
 
 
 def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
@@ -297,10 +317,11 @@ def integration_test(broker: bk.Broker, ticker: str = DEFAULT_PROBE,
     r.detail["label"] = label
     r.detail["cycle"] = cycle
 
-    # Settle any leftover probe order FIRST. Each run mints a cycle id from the
-    # clock, so a restart would otherwise create a new client_order_id and submit
-    # a second buy against a position the venue already filled.
-    if resume_unresolved(led, broker, r, poll_attempts, poll_seconds):
+    # Settle the books against the venue FIRST, read-only. Each run mints a cycle
+    # id from the clock, so a restart would otherwise create a new
+    # client_order_id and submit a second buy against a position the venue has
+    # already filled.
+    if reconcile_on_restart(led, broker, r, poll_attempts, poll_seconds):
         _record_snapshot(led, r, broker, cycle)
         return r
 
