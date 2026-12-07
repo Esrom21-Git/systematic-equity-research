@@ -1,5 +1,13 @@
 # Pre-registration: the first real-data run
 
+> **SUPERSEDED by [FREEZE.md](FREEZE.md).** This document was never committed to: its
+> blanks were never filled and no run was made against it. The data audit then showed the
+> data could not support the single definitive run it describes, so the evaluation was
+> re-scoped as exploratory and frozen in `FREEZE.md` instead. That is the specification
+> the published result was measured against. This file is kept unchanged below as a
+> record of what was originally planned. Results are summarised in
+> [../RESULTS.md](../RESULTS.md).
+
 Status: **DRAFT — not yet committed to.** Fill in the two blanks below, commit this file,
 and only then run `qm research` on real data. Committing it first is the whole point: the
 deflated Sharpe ratio and the factor log already in this repo protect against p-hacking
