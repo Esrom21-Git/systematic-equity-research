@@ -16,3 +16,16 @@ changed — same windows, strategies, eligibility and costs — so the re-run is
 comparable to these numbers.
 
 The sealed holdout was not examined in either set.
+
+## The published run (added later)
+
+- `20261130T073400Z_evaluate` — the run behind the published result: `mom_12_1` primary
+  excess +1.83%/yr, t +0.37, 47 months. Produced after the data correction, against the
+  same frozen specification. Archived here because it previously existed only in the
+  git-ignored `research/runs/`, so the run backing the headline number was not in the
+  repository at all.
+
+  It recorded `git: 44e6554-dirty`, meaning it was produced from an uncommitted tree.
+  Its input price snapshot was not preserved. See [../../RESULTS.md](../../RESULTS.md)
+  for what that means for reproducibility.
+

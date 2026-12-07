@@ -1,10 +1,20 @@
 # quant-momentum
 
-Private research repo: can a disciplined momentum strategy, an ML ranking model, or a
+Public research repo: can a disciplined momentum strategy, an ML ranking model, or a
 candle forecaster beat simple benchmarks on US large caps,
 **once survivorship, lookahead, costs and multiple testing are handled honestly?**
 
-Research only. Not investment advice. No real money before a forward paper-trading record.
+Research only. Not investment advice. **Paper trading only**: the broker adapter is
+hardwired to Alpaca's paper endpoint and there is no code path to a live account.
+
+## Result so far
+
+**No demonstrated edge, and preliminary.** Plain 12-1 momentum beat equal weight by
++1.83% a year over 47 months, t = +0.37, against a frozen hurdle of t >= 2.0. The blend
+underperformed. 97 of 703 index members have no price data, including two failed banks,
+so the result is flattered rather than hurt by the gaps. The published figures match
+their saved run exactly, but that run cannot yet be re-executed from its original
+inputs. Broker execution is unverified. Full summary: [RESULTS.md](RESULTS.md).
 
 ## Quick start
 
@@ -40,9 +50,12 @@ qm research --tax-short 0.35 --tax-long 0.15   # after-tax table; 0 = sheltered 
   blend on exactly the months they cover and, above 12 months, get their own backtest
   and after-tax rows. Below that they are reported but kept out of the tables.
 
-Before the first real-data run, fill in and commit
+The evaluation is frozen in [research/FREEZE.md](research/FREEZE.md), which supersedes
 [research/PREREGISTRATION.md](research/PREREGISTRATION.md). The deflated Sharpe and the
 trial log only protect you if the thresholds exist before the numbers do.
+
+The exploratory `research` workflow is **manual-only** (`workflow_dispatch`); it no
+longer runs on a schedule. CI still runs on every push and pull request.
 
 ### Candle forecasters
 
@@ -111,7 +124,11 @@ See [DESIGN.md](DESIGN.md) for the methodology, decisions, and known threats to 
 - [x] Point-in-time universe, walk-forward ML, factor lab, CI
 - [x] Own candle forecaster (no cutoff) with vendored Kronos as a benchmark
 - [x] Baseline gate (`naive_blend`) and after-tax backtest
-- [ ] Commit the pre-registration, then the first real-data run and write-up
+- [x] Frozen exploratory evaluation on real data, and write-up ([RESULTS.md](RESULTS.md))
+- [ ] Restore a reproducible price snapshot with a content hash, so the published run can
+      be re-executed from its original inputs
+- [ ] Broker acceptance: whole-share and fractional probes flat, zero open orders,
+      at most $0.01 unexplained
 - [ ] Delisting returns (CRSP-style) to close the remaining survivorship gap
 - [ ] Paper trading: monthly picks, manual approval, append-only ledger, kill switch
 - [ ] Port execution simulation to nautilus_trader (slippage, fills)

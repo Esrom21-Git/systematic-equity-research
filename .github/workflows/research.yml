@@ -2,8 +2,6 @@ name: scheduled research
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "17 13 1 * *"
 
 permissions:
   contents: read

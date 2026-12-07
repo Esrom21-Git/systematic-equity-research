@@ -1,0 +1,15 @@
+{
+  "kind": "evaluate",
+  "config": {
+    "years": 10,
+    "freeze": "ac1fc6a"
+  },
+  "data": {
+    "tickers": 606,
+    "first_date": "2015-11-30",
+    "last_date": "2026-11-27",
+    "checksum": 122195.7071
+  },
+  "git": "44e6554-dirty",
+  "created_utc": "20261130T073400Z"
+}

@@ -1,3 +1,11 @@
+# Broker and paper-account records stay local. This repository is public, and
+# these hold real (paper) account activity: integration probe ledgers, the formal
+# forward-record ledgers from v2 on, scheduler logs and alert files.
+paper/integration/
+paper/*-v2/
+paper/logs/
+paper/alerts/
+
 .venv/
 __pycache__/
 *.pyc
